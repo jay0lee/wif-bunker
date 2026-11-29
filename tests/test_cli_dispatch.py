@@ -85,8 +85,109 @@ class TestSubcommandDispatch:
             _main_impl()
         mock_run_agent.assert_called_once()
         assert mock_run_agent.call_args.kwargs["port"] == 8765
-        assert mock_run_agent.call_args.kwargs["adc_path"] == "adc-agent.json"
+        assert mock_run_agent.call_args.kwargs["adc_path"] == tmp_path.resolve() / "adc-agent.json"
         assert mock_run_agent.call_args.kwargs["eager_warm"] is True
+
+    def test_env_subcommand_generates_adc_and_prints_exports(self, tmp_path, sample_bunker_config, capsys):
+        bunker_file = tmp_path / "bunker.json"
+        sample_bunker_config.save(bunker_file)
+        expected_adc = tmp_path.resolve() / "adc.json"
+        assert not expected_adc.exists()
+
+        with patch("sys.argv", ["wif-bunker", "env", "--config", str(bunker_file), "--shell", "sh"]):
+            _main_impl()
+
+        assert expected_adc.exists()
+        captured = capsys.readouterr()
+        lines = captured.out.strip().splitlines()
+        assert lines == [
+            "export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1",
+            f"export GOOGLE_APPLICATION_CREDENTIALS={expected_adc}",
+        ]
+        # Second run reuses existing executable adc.json without rewriting
+        mtime_before = expected_adc.stat().st_mtime_ns
+        with patch("sys.argv", ["wif-bunker", "env", "--config", str(bunker_file), "--shell", "powershell"]):
+            _main_impl()
+        assert expected_adc.stat().st_mtime_ns == mtime_before
+        ps_lines = capsys.readouterr().out.strip().splitlines()
+        assert ps_lines == [
+            '$env:GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES="1"',
+            f'$env:GOOGLE_APPLICATION_CREDENTIALS="{expected_adc}"',
+        ]
+
+    def test_env_subcommand_upgrades_old_agent_adc_and_supports_write_adc(self, tmp_path, sample_bunker_config, capsys):
+        bunker_file = tmp_path / "bunker.json"
+        sample_bunker_config.save(bunker_file)
+        adc_file = tmp_path / "adc.json"
+        adc_file.write_text(json.dumps({"token_url": "http://127.0.0.1:41234/v1/token"}), encoding="utf-8")
+
+        with patch("sys.argv", ["wif-bunker", "env", "--config", str(bunker_file), "--shell", "cmd"]):
+            _main_impl()
+
+        data = json.loads(adc_file.read_text(encoding="utf-8"))
+        assert "executable" in data["credential_source"]
+        out_lines = capsys.readouterr().out.strip().splitlines()
+        assert out_lines == [
+            "set GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1",
+            f"set GOOGLE_APPLICATION_CREDENTIALS={adc_file.resolve()}",
+        ]
+
+        # Explicit --write-adc with custom lifetime
+        with patch(
+            "sys.argv",
+            [
+                "wif-bunker",
+                "env",
+                "--config",
+                str(bunker_file),
+                "--write-adc",
+                "--jwt-lifetime",
+                "900",
+                "--shell",
+                "sh",
+            ],
+        ):
+            _main_impl()
+        data = json.loads(adc_file.read_text(encoding="utf-8"))
+        assert "--lifetime 900" in data["credential_source"]["executable"]["command"]
+
+    def test_env_subcommand_agent_and_unset(self, tmp_path, sample_bunker_config, capsys):
+        bunker_file = tmp_path / "bunker.json"
+        sample_bunker_config.save(bunker_file)
+        agent_adc = tmp_path / "adc-agent.json"
+
+        # Missing agent ADC raises FileNotFoundError
+        with (
+            patch("sys.argv", ["wif-bunker", "env", "--config", str(bunker_file), "--agent"]),
+            pytest.raises(FileNotFoundError, match="Agent ADC config not found"),
+        ):
+            _main_impl()
+
+        # Present but stopped agent logs warning to stderr and prints export to stdout
+        agent_adc.write_text(json.dumps({"token_url": "http://127.0.0.1:41234/v1/token"}), encoding="utf-8")
+        with (
+            patch("wif_bunker.cli._probe_agent_endpoint", return_value=None),
+            patch("sys.argv", ["wif-bunker", "env", "--config", str(bunker_file), "--agent", "--shell", "sh"]),
+        ):
+            _main_impl()
+        captured = capsys.readouterr()
+        assert captured.out.strip() == f"export GOOGLE_APPLICATION_CREDENTIALS={agent_adc.resolve()}"
+
+        # --unset across all shells
+        for shell, expected in (
+            ("sh", ["unset GOOGLE_APPLICATION_CREDENTIALS", "unset GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"]),
+            (
+                "powershell",
+                [
+                    "Remove-Item Env:GOOGLE_APPLICATION_CREDENTIALS -ErrorAction SilentlyContinue",
+                    "Remove-Item Env:GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES -ErrorAction SilentlyContinue",
+                ],
+            ),
+            ("cmd", ["set GOOGLE_APPLICATION_CREDENTIALS=", "set GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES="]),
+        ):
+            with patch("sys.argv", ["wif-bunker", "env", "--unset", "--shell", shell]):
+                _main_impl()
+            assert capsys.readouterr().out.strip().splitlines() == expected
 
     def test_sign_jwt_subcommand_json_and_raw(self, tmp_path, sample_bunker_config, capsys):
         bunker_file = tmp_path / "bunker.json"

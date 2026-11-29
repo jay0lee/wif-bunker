@@ -225,6 +225,10 @@ def _log_activation_commands(
         if not allow_exec_set:
             logger.info("  %s", format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"))
         logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(exec_adc_path.resolve())))
+        if sys.platform == "win32":
+            logger.info("  (or in PowerShell: wif-bunker env | Invoke-Expression)")
+        else:
+            logger.info('  (or apply automatically: eval "$(wif-bunker env)")')
         if agent_running:
             logger.info("Or to use the running backup agent instead:")
             logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(agent_adc_path.resolve())))
@@ -234,8 +238,13 @@ def _log_activation_commands(
         logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(agent_adc_path.resolve())))
     else:
         logger.info("")
-        logger.info("No active WIF Bunker ADC file found. Run 'wif-bunker setup' to create %s,", exec_adc_path.name)
-        logger.info("or start the backup agent: wif-bunker agent --config %s", bunker_path)
+        logger.info(
+            "No active executable ADC file found. Generate %s from %s with:",
+            exec_adc_path.name,
+            bunker_path.name,
+        )
+        logger.info("  wif-bunker env --config %s", bunker_path)
+        logger.info("Or start the backup agent: wif-bunker agent --config %s", bunker_path)
 
 
 def _report_shell_adc_status(
@@ -308,7 +317,7 @@ def _run_status(
     logger.info("=== WIF Bunker Status ===")
 
     bunker_file = Path(config_path) if config_path else Path.cwd() / "bunker.json"
-    exec_adc_file = Path(adc_path) if adc_path else Path.cwd() / DEFAULT_EXECUTABLE_ADC_FILE
+    exec_adc_file = Path(adc_path) if adc_path else bunker_file.resolve().parent / DEFAULT_EXECUTABLE_ADC_FILE
     agent_adc_file = Path(agent_adc_path) if agent_adc_path else exec_adc_file.resolve().parent / DEFAULT_AGENT_ADC_FILE
 
     if not bunker_file.exists():

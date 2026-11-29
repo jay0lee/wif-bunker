@@ -103,11 +103,24 @@ def redact_tokens(text: str) -> str:
     return text
 
 
-def format_env_cmd(name: str, value: str) -> str:
+def format_env_cmd(name: str, value: str, *, shell: str = "auto") -> str:
     """Return a copy-pasteable shell command to set *name* to *value*."""
-    if sys.platform == "win32":
+    resolved = ("powershell" if sys.platform == "win32" else "sh") if shell == "auto" else shell
+    if resolved == "powershell":
         return f'$env:{name}="{value}"'
+    if resolved == "cmd":
+        return f"set {name}={value}"
     return f"export {name}={shlex.quote(value)}"
+
+
+def format_unset_env_cmd(name: str, *, shell: str = "auto") -> str:
+    """Return a copy-pasteable shell command to unset *name*."""
+    resolved = ("powershell" if sys.platform == "win32" else "sh") if shell == "auto" else shell
+    if resolved == "powershell":
+        return f"Remove-Item Env:{name} -ErrorAction SilentlyContinue"
+    if resolved == "cmd":
+        return f"set {name}="
+    return f"unset {name}"
 
 
 def yubikey_not_found_hint() -> str:

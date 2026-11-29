@@ -28,7 +28,13 @@ from wif_bunker.config import (
     WorkloadConfig,
 )
 from wif_bunker.gcp_client import GCPClient
-from wif_bunker.modes import _run_all_versions, _run_attest, _run_status
+from wif_bunker.modes import (
+    _classify_adc_file,
+    _probe_agent_endpoint,
+    _run_all_versions,
+    _run_attest,
+    _run_status,
+)
 from wif_bunker.oidc import (
     build_executable_adc_config,
     build_jwks_from_signer,
@@ -43,6 +49,7 @@ from wif_bunker.utils import (
     SYM_OK,
     _CleanFormatter,
     format_env_cmd,
+    format_unset_env_cmd,
     preflight_check_write_access,
     set_redaction,
     with_retries,
@@ -326,8 +333,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     out_grp.add_argument("--config", default="bunker.json", help="Path to write bunker.json (default: bunker.json).")
     out_grp.add_argument(
         "--adc-file",
-        default=DEFAULT_EXECUTABLE_ADC_FILE,
-        help=f"Path to write executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE}).",
+        default=None,
+        help=f"Path to write executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE} alongside --config).",
     )
     out_grp.add_argument(
         "--no-adc",
@@ -376,8 +383,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
     p_agent.add_argument(
         "--adc-file",
-        default=DEFAULT_AGENT_ADC_FILE,
-        help=f"Path to write/update agent ADC config (default: {DEFAULT_AGENT_ADC_FILE}).",
+        default=None,
+        help=f"Path to write/update agent ADC config (default: {DEFAULT_AGENT_ADC_FILE} alongside --config).",
     )
     p_agent.add_argument(
         "--port",
@@ -426,6 +433,50 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Print only the compact JWT string instead of the Pluggable Auth JSON envelope.",
     )
 
+    # ── env ──
+    p_env = subparsers.add_parser(
+        "env",
+        parents=[common],
+        help='Print shell commands to enable WIF Bunker ADC (e.g. eval "$(wif-bunker env)").',
+    )
+    p_env.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
+    p_env.add_argument(
+        "--adc-file",
+        default=None,
+        help=f"Path to ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE}, or {DEFAULT_AGENT_ADC_FILE} with --agent).",
+    )
+    p_env.add_argument(
+        "--agent",
+        action="store_true",
+        help=f"Print env vars for the backup caching agent ({DEFAULT_AGENT_ADC_FILE}).",
+    )
+    p_env.add_argument(
+        "--write-adc",
+        action="store_true",
+        help=f"Regenerate executable {DEFAULT_EXECUTABLE_ADC_FILE} from bunker.json before printing env vars.",
+    )
+    p_env.add_argument(
+        "--executable-cache-file",
+        help="Optional JWT cache file path when generating executable ADC config.",
+    )
+    p_env.add_argument(
+        "--jwt-lifetime",
+        type=int,
+        default=None,
+        help="Optional OIDC JWT validity in seconds when generating executable ADC config.",
+    )
+    p_env.add_argument(
+        "--shell",
+        choices=("auto", "sh", "powershell", "cmd"),
+        default="auto",
+        help="Shell syntax to emit (default: auto).",
+    )
+    p_env.add_argument(
+        "--unset",
+        action="store_true",
+        help="Print commands to unset WIF Bunker ADC environment variables.",
+    )
+
     # ── status ──
     p_status = subparsers.add_parser(
         "status",
@@ -435,8 +486,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
     p_status.add_argument(
         "--adc-file",
-        default=DEFAULT_EXECUTABLE_ADC_FILE,
-        help=f"Path to executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE}).",
+        default=None,
+        help=f"Path to executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE} alongside --config).",
     )
     p_status.add_argument(
         "--agent-adc-file",
@@ -661,21 +712,15 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     bunker_cfg.save(bunker_path)
     logger.info("=== 5) Configuration Saved: %s ===", bunker_path)
 
-    adc_path = Path(args.adc_file).resolve()
+    adc_path = Path(args.adc_file).resolve() if args.adc_file else bunker_path.parent / DEFAULT_EXECUTABLE_ADC_FILE
     if args.write_executable_adc:
-        cache_file = (
-            Path(args.executable_cache_file).resolve()
-            if args.executable_cache_file
-            else adc_path.parent / ".wif-bunker-jwt-cache.json"
-        )
-        exec_adc = build_executable_adc_config(
+        _write_executable_adc_file(
             bunker_cfg,
-            bunker_config_path=bunker_path,
-            command_path=_resolve_self_command(),
-            output_file=cache_file,
-            jwt_lifetime_seconds=args.jwt_lifetime,
+            bunker_path=bunker_path,
+            adc_path=adc_path,
+            executable_cache_file=args.executable_cache_file,
+            jwt_lifetime=args.jwt_lifetime,
         )
-        write_secure_file(adc_path, json.dumps(exec_adc, indent=2) + "\n")
         logger.info("    Executable ADC config written: %s", adc_path)
 
     # Step 6: Live End-to-End Verification (OIDC JWT → STS → SA → Agent ADC)
@@ -700,15 +745,82 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     logger.info("=" * 70)
 
 
+def _write_executable_adc_file(
+    bunker_cfg: BunkerConfig,
+    *,
+    bunker_path: Path,
+    adc_path: Path,
+    executable_cache_file: str | None = None,
+    jwt_lifetime: int | None = None,
+) -> Path:
+    """Write an executable-mode ``adc.json`` with a sibling JWT cache file."""
+    cache_file = (
+        Path(executable_cache_file).resolve()
+        if executable_cache_file
+        else adc_path.parent / ".wif-bunker-jwt-cache.json"
+    )
+    exec_adc = build_executable_adc_config(
+        bunker_cfg,
+        bunker_config_path=bunker_path,
+        command_path=_resolve_self_command(),
+        output_file=cache_file,
+        jwt_lifetime_seconds=jwt_lifetime,
+    )
+    write_secure_file(adc_path, json.dumps(exec_adc, indent=2) + "\n")
+    return adc_path
+
+
+def _cmd_env(args: argparse.Namespace) -> None:
+    """Execute ``wif-bunker env`` (print copy-pasteable/eval-able shell env vars)."""
+    if args.unset:
+        print(format_unset_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", shell=args.shell))
+        print(format_unset_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", shell=args.shell))
+        return
+
+    bunker_path = Path(args.config).resolve()
+    if args.agent:
+        adc_path = Path(args.adc_file).resolve() if args.adc_file else bunker_path.parent / DEFAULT_AGENT_ADC_FILE
+        kind, adc_cfg = _classify_adc_file(adc_path)
+        if kind == "missing":
+            raise FileNotFoundError(
+                f"Agent ADC config not found: {adc_path}\n"
+                f"Start the backup agent first: wif-bunker agent --config {bunker_path}"
+            )
+        if kind == "agent" and adc_cfg is not None:
+            token_url = str(adc_cfg.get("token_url", ""))
+            if _probe_agent_endpoint(token_url) is None:
+                logger.warning("WIF Bunker agent does not appear to be running at %s", token_url)
+        print(format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path), shell=args.shell))
+        return
+
+    adc_path = Path(args.adc_file).resolve() if args.adc_file else bunker_path.parent / DEFAULT_EXECUTABLE_ADC_FILE
+    kind, _ = _classify_adc_file(adc_path)
+    if args.write_adc or kind != "executable":
+        bunker_cfg = BunkerConfig.load(bunker_path)
+        _write_executable_adc_file(
+            bunker_cfg,
+            bunker_path=bunker_path,
+            adc_path=adc_path,
+            executable_cache_file=args.executable_cache_file,
+            jwt_lifetime=args.jwt_lifetime,
+        )
+        logger.warning("Generated executable ADC config: %s", adc_path)
+
+    print(format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1", shell=args.shell))
+    print(format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path), shell=args.shell))
+
+
 def _cmd_agent(args: argparse.Namespace) -> None:
     """Execute ``wif-bunker agent``."""
-    bunker_cfg = BunkerConfig.load(args.config)
+    bunker_path = Path(args.config).resolve()
+    bunker_cfg = BunkerConfig.load(bunker_path)
     signer = load_signer(bunker_cfg.signer)
+    adc_path = Path(args.adc_file) if args.adc_file else bunker_path.parent / DEFAULT_AGENT_ADC_FILE
     run_agent_foreground(
         bunker_cfg,
         signer,
         port=args.port,
-        adc_path=args.adc_file,
+        adc_path=adc_path,
         secret_path=args.secret_file,
         refresh_margin_seconds=args.refresh_margin,
         eager_warm=args.warm,
@@ -768,6 +880,9 @@ def _main_impl() -> None:
     if args.command == "sign-jwt":
         log_stream = sys.stderr
         log_level = logging.DEBUG if args.debug else logging.ERROR
+    elif args.command == "env":
+        log_stream = sys.stderr
+        log_level = logging.DEBUG if args.debug else logging.WARNING
     else:
         log_stream = None
         log_level = logging.DEBUG if args.debug else logging.INFO
@@ -791,6 +906,8 @@ def _main_impl() -> None:
         _cmd_setup(args, parser)
     elif args.command == "agent":
         _cmd_agent(args)
+    elif args.command == "env":
+        _cmd_env(args)
     elif args.command == "sign-jwt":
         _cmd_sign_jwt(args)
     elif args.command == "status":

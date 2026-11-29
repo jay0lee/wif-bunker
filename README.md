@@ -92,14 +92,20 @@ wif-bunker setup \
 
 ### 4. Use your credentials
 
-Set the two environment variables printed at the end of `setup`:
+Print the exact environment variables for your config at any time — or apply them straight into your current shell:
 
 ```bash
-export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1
-export GOOGLE_APPLICATION_CREDENTIALS=/path/to/adc.json
+# Inspect what to set (also generates adc.json from bunker.json if missing):
+wif-bunker env
+
+# Or apply them directly into bash / zsh:
+eval "$(wif-bunker env)"
+
+# On Windows PowerShell:
+wif-bunker env | Invoke-Expression
 ```
 
-Not sure if your current shell is wired up? Run `wif-bunker status` at any time — it inspects your active shell credentials, verifies live authentication with Google Cloud, and prints the exact commands to run if any environment variables are missing.
+You can also run `wif-bunker status` at any time to verify which credentials your shell is currently using and test live authentication with Google Cloud.
 
 Any tool or library that supports Google Cloud Application Default Credentials now authenticates using your hardware key automatically:
 
@@ -174,6 +180,7 @@ Here are the moving parts and Google's documentation if you'd like to dig deeper
 | Command | What it does |
 |---|---|
 | `wif-bunker setup` | Link a hardware key to Google Cloud and create `bunker.json` and `adc.json` |
+| `wif-bunker env` | Print (or `eval`) the shell environment variables needed for your current config |
 | `wif-bunker status` | Check active shell ADC, print missing env vars, and test live Google Cloud auth |
 | `wif-bunker agent` | Run the optional backup localhost token-caching agent (writes `adc-agent.json`) |
 | `wif-bunker sign-jwt` | Ask your hardware key to sign a short-lived token (called automatically by `adc.json`) |

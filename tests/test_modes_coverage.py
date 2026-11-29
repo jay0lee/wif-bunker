@@ -22,7 +22,7 @@ from wif_bunker.modes import (
     _run_attest,
     _run_status,
 )
-from wif_bunker.utils import format_env_cmd
+from wif_bunker.utils import format_env_cmd, format_unset_env_cmd
 
 
 class TestDefaultAttestDir:
@@ -157,8 +157,12 @@ class TestAdcHelpersAndShellStatus:
         with patch("sys.platform", "linux"):
             assert format_env_cmd("FOO", "1") == "export FOO=1"
             assert format_env_cmd("FOO", "/a b/adc.json") == "export FOO='/a b/adc.json'"
+            assert format_unset_env_cmd("FOO") == "unset FOO"
         with patch("sys.platform", "win32"):
             assert format_env_cmd("FOO", r"C:\path\adc.json") == r'$env:FOO="C:\path\adc.json"'
+            assert format_unset_env_cmd("FOO") == "Remove-Item Env:FOO -ErrorAction SilentlyContinue"
+        assert format_env_cmd("FOO", "1", shell="cmd") == "set FOO=1"
+        assert format_unset_env_cmd("FOO", shell="cmd") == "set FOO="
 
     def test_shell_adc_active_executable(self, tmp_path, monkeypatch, caplog):
         adc = tmp_path / "adc.json"
@@ -273,7 +277,19 @@ class TestAdcHelpersAndShellStatus:
                 bunker_path=tmp_path / "bunker.json",
             )
         assert "no local ADC active" in caplog.text
-        assert "No active WIF Bunker ADC file found" in caplog.text
+        assert "No active executable ADC file found" in caplog.text
+
+        # Windows PowerShell tip when executable ADC exists and env is unset
+        caplog.clear()
+        with patch("sys.platform", "win32"), caplog.at_level(logging.INFO):
+            _report_shell_adc_status(
+                exec_adc_path=exec_adc,
+                exec_kind="executable",
+                agent_adc_path=agent_adc,
+                agent_running=False,
+                bunker_path=tmp_path / "bunker.json",
+            )
+        assert "Invoke-Expression" in caplog.text
 
 
 class TestRunStatusSuccess:
