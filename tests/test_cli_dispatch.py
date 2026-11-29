@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import sys
 from unittest.mock import patch
 
@@ -102,7 +103,7 @@ class TestSubcommandDispatch:
         lines = captured.out.strip().splitlines()
         assert lines == [
             "export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1",
-            f"export GOOGLE_APPLICATION_CREDENTIALS={expected_adc}",
+            f"export GOOGLE_APPLICATION_CREDENTIALS={shlex.quote(str(expected_adc))}",
         ]
         # Second run reuses existing executable adc.json without rewriting
         mtime_before = expected_adc.stat().st_mtime_ns
@@ -171,7 +172,7 @@ class TestSubcommandDispatch:
         ):
             _main_impl()
         captured = capsys.readouterr()
-        assert captured.out.strip() == f"export GOOGLE_APPLICATION_CREDENTIALS={agent_adc.resolve()}"
+        assert captured.out.strip() == f"export GOOGLE_APPLICATION_CREDENTIALS={shlex.quote(str(agent_adc.resolve()))}"
 
         # --unset across all shells
         for shell, expected in (
