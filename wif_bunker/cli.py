@@ -19,7 +19,9 @@ from google.auth.transport.requests import AuthorizedSession
 from wif_bunker import __version__
 from wif_bunker.agent import run_agent_foreground, start_agent
 from wif_bunker.config import (
+    DEFAULT_AGENT_ADC_FILE,
     DEFAULT_AGENT_REFRESH_MARGIN_SECONDS,
+    DEFAULT_EXECUTABLE_ADC_FILE,
     DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS,
     SIGNER_TYPES,
     BunkerConfig,
@@ -40,6 +42,7 @@ from wif_bunker.utils import (
     SYM_FAIL,
     SYM_OK,
     _CleanFormatter,
+    format_env_cmd,
     preflight_check_write_access,
     set_redaction,
     with_retries,
@@ -321,15 +324,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
     out_grp = p_setup.add_argument_group("Output options")
     out_grp.add_argument("--config", default="bunker.json", help="Path to write bunker.json (default: bunker.json).")
-    out_grp.add_argument("--adc-file", default="adc.json", help="Path to write adc.json (default: adc.json).")
+    out_grp.add_argument(
+        "--adc-file",
+        default=DEFAULT_EXECUTABLE_ADC_FILE,
+        help=f"Path to write executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE}).",
+    )
     out_grp.add_argument(
         "--no-adc",
         dest="write_executable_adc",
         action="store_false",
         default=True,
         help=(
-            "Do not write an executable-mode adc.json "
-            "(only write bunker.json; run 'wif-bunker agent' to create adc.json)."
+            f"Do not write an executable-mode {DEFAULT_EXECUTABLE_ADC_FILE} "
+            f"(only write bunker.json; run 'wif-bunker agent' to create {DEFAULT_AGENT_ADC_FILE})."
         ),
     )
     out_grp.add_argument(
@@ -364,10 +371,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_agent = subparsers.add_parser(
         "agent",
         parents=[common],
-        help="Run the foreground localhost token-caching agent (1 hardware sign/hr across all ADC clients).",
+        help="Run the optional localhost token-caching agent (writes adc-agent.json).",
     )
     p_agent.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
-    p_agent.add_argument("--adc-file", default="adc.json", help="Path to write/update adc.json (default: adc.json).")
+    p_agent.add_argument(
+        "--adc-file",
+        default=DEFAULT_AGENT_ADC_FILE,
+        help=f"Path to write/update agent ADC config (default: {DEFAULT_AGENT_ADC_FILE}).",
+    )
     p_agent.add_argument(
         "--port",
         type=int,
@@ -419,10 +430,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_status = subparsers.add_parser(
         "status",
         parents=[common],
-        help="Inspect bunker.json, check running agent health, and verify live OIDC STS authentication.",
+        help="Inspect bunker.json, active shell ADC environment, and verify live OIDC STS authentication.",
     )
     p_status.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
-    p_status.add_argument("--adc-file", default="adc.json", help="Path to adc.json (default: adc.json).")
+    p_status.add_argument(
+        "--adc-file",
+        default=DEFAULT_EXECUTABLE_ADC_FILE,
+        help=f"Path to executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE}).",
+    )
+    p_status.add_argument(
+        "--agent-adc-file",
+        default=None,
+        help=f"Path to optional agent ADC config (default: {DEFAULT_AGENT_ADC_FILE} alongside --adc-file).",
+    )
 
     # ── attest ──
     p_attest = subparsers.add_parser(
@@ -667,16 +687,16 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     logger.info("WIF Bunker OIDC Setup Complete!")
     if args.write_executable_adc:
         logger.info("")
-        logger.info("Ready to use immediately (daemon-less executable ADC — 1 HW sign/hour):")
-        logger.info("  export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1")
-        logger.info("  export GOOGLE_APPLICATION_CREDENTIALS=%s", adc_path)
+        logger.info("Ready to use immediately (executable ADC — default, 1 HW sign/hour):")
+        logger.info("  %s", format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"))
+        logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path)))
         logger.info("")
-        logger.info("Or start the localhost caching agent (optional, for high-concurrency workloads):")
-        logger.info("  wif-bunker agent --config %s --adc-file %s", bunker_path, adc_path)
+        logger.info("Optional backup caching agent (writes separate %s):", DEFAULT_AGENT_ADC_FILE)
+        logger.info("  wif-bunker agent --config %s", bunker_path)
     else:
         logger.info("")
-        logger.info("Start the caching token agent to generate %s (1 HW sign/hour):", adc_path)
-        logger.info("  wif-bunker agent --config %s --adc-file %s", bunker_path, adc_path)
+        logger.info("Start the backup caching agent to generate %s (1 HW sign/hour):", DEFAULT_AGENT_ADC_FILE)
+        logger.info("  wif-bunker agent --config %s", bunker_path)
     logger.info("=" * 70)
 
 
@@ -774,7 +794,7 @@ def _main_impl() -> None:
     elif args.command == "sign-jwt":
         _cmd_sign_jwt(args)
     elif args.command == "status":
-        _run_status(config_path=args.config, adc_path=args.adc_file)
+        _run_status(config_path=args.config, adc_path=args.adc_file, agent_adc_path=args.agent_adc_file)
     elif args.command == "attest":
         _cmd_attest(args)
     else:

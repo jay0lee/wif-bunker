@@ -1,97 +1,117 @@
 # WIF Bunker
 
-**Pure-Python, Hardware-Backed OIDC Workload Identity Federation for Google Cloud**
+**Easy-to-set-up, hardware-backed Google Cloud service account credentials — with no key files on disk.**
 
 > [!WARNING]
 > **Beta Software** — WIF Bunker is under active development and has not yet been proven in production environments. It is suitable for development, testing, and non-critical workloads. Bug reports and field testing feedback are welcome via [Issues](https://github.com/jay0lee/wif-bunker/issues).
 
-WIF Bunker binds a **pre-existing non-exportable hardware key** (TPM 2.0, Apple Secure Enclave, YubiKey PIV, PKCS#11 HSM, or FIDO2 security key) to Google Cloud [Workload Identity Federation](https://cloud.google.com/iam/docs/workload-identity-federation) using **Static-JWKS OIDC** — no external Identity Provider, no mTLS, no Rust native libraries, and no exportable service account JSON keys on disk.
+Google Cloud strongly recommends [avoiding downloaded service account key files](https://cloud.google.com/iam/docs/best-practices-for-managing-service-account-keys) because anyone who copies a JSON key file can use it from anywhere. On servers, workstations, or admin machines outside Google Cloud, replacing those key files usually meant standing up an external identity provider or wrestling with complex auth plumbing.
 
-Its built-in localhost token-caching agent (`wif-bunker agent`) signs **once per hour** with your hardware key and serves cached Google OAuth2 access tokens to **100% stock ADC clients** (Python, Go, Node, Java, Terraform, GAM, `gcloud`) over `127.0.0.1` — even across hundreds of parallel workers or Domain-Wide Delegation loops.
+**WIF Bunker makes it simple.** It ties a Google Cloud service account directly to a hardware security chip you already have — like your computer's built-in TPM, a Mac's Secure Enclave, or a plugged-in YubiKey. Your private key never leaves the hardware, and your existing Google Cloud tools (`gcloud`, Python/Go/Node/Java apps, Terraform, GAM) keep working out of the box.
 
-> **Looking for the legacy X.509 mTLS / ECP engine?** The `hardmTLS` Rust library has been preserved in its own standalone repository at **[jay0lee/hardmtls](https://github.com/jay0lee/hardmtls)**.
+## Why Use WIF Bunker?
 
-## Why WIF Bunker v2?
+- **No stealable key files:** Even if someone copies every file off your machine, they cannot use your service account without physical access to your hardware.
+- **No identity server to run:** You don't need Okta, Entra ID, or a public web server. Setup registers your hardware's public key directly with Google Cloud.
+- **No surprise certificate expirations:** Unlike X.509 certificate federation (which enforces a 390-day maximum cert lifetime), your hardware's public key never expires on Google Cloud — rotate keys whenever you choose.
+- **Works with your existing tools:** Generates a standard Google Cloud [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) (`adc.json`) file — no custom SDK patches or code rewrites.
+- **Fast and unobtrusive:** Signs with your hardware key **once per hour** and caches the short-lived credential automatically, so scripts and apps stay snappy.
+- **Cross-platform:** Pre-built binaries and installers for Linux (x64 & ARM64), macOS (Apple Silicon), and Windows (x64 & ARM64).
 
-| | Service Account JSON Keys | WIF Bunker v2 (Static-JWKS OIDC) |
+## Supported Hardware
+
+WIF Bunker works with a hardware key you create once beforehand (it never resets or overwrites your hardware). Signing is handled through [jay0lee/dpop-signers](https://github.com/jay0lee/dpop-signers):
+
+| Hardware | `--signer` value | One-Time Key Setup Guide |
 |---|---|---|
-| **Private key location** | Exportable JSON file on disk | Non-exportable hardware key (TPM, SE, YubiKey, PKCS#11, FIDO2) |
-| **External IdP required?** | No | **No** — public JWK uploaded directly to GCP WIF provider |
-| **Client SDK compatibility** | Stock ADC | **100% stock ADC** (plain HTTPS / localhost HTTP, zero custom patches) |
-| **Performance (e.g. GAM DwD)** | Fast | **1 hardware sign/hour** across all local processes via `wif-bunker agent` |
-| **Binary / TLS stack** | Pure Python | **100% Pure Python** — no shared OpenSSL / mTLS constraints |
-| **Hardware Attestation** | None | Optional read-only `wif-bunker attest` (TPM 2.0 & YubiKey PIV) |
+| Linux TPM chip (TPM 2.0) | `linux-tpm` | [Linux TPM guide](https://github.com/jay0lee/dpop-signers/tree/main/linux-tpm) |
+| Windows TPM / Certificate Store | `windows-certstore` | [Windows Certificate Store guide](https://github.com/jay0lee/dpop-signers/tree/main/windows-certstore) |
+| Mac Secure Enclave (Apple Silicon) | `macos-secureenclave` | [macOS Secure Enclave guide](https://github.com/jay0lee/dpop-signers/tree/main/macos-secureenclave) |
+| YubiKey 5 (PIV slot `9c`, `9a`, `9d`, or `9e`) | `yubikey` | [YubiKey guide](https://github.com/jay0lee/dpop-signers/tree/main/yubikey) |
+| Smart card or HSM (PKCS#11) | `pkcs11` | [PKCS#11 guide](https://github.com/jay0lee/dpop-signers/tree/main/pkcs11) |
+| FIDO2 security key (`previewSign`) | `fido2-previewsign` | [FIDO2 guide](https://github.com/jay0lee/dpop-signers/tree/main/fido2-previewsign) |
+| Local key file *(testing / dev only)* | `software` | Standard P-256 (`ES256`) or RSA (`RS256`) PEM file |
 
-## Supported Hardware Signers
+## Quick Start
 
-WIF Bunker delegates all hardware signing to the pluggable signers in **[jay0lee/dpop-signers](https://github.com/jay0lee/dpop-signers)** and does **not** provision or overwrite keys. Provision a key once using the instructions for your hardware:
+### 1. Install WIF Bunker
 
-| `--signer` | Hardware | Provisioning Guide |
-|---|---|---|
-| `linux-tpm` | Linux TPM 2.0 persistent handle (e.g. `0x81000001`) | [dpop-signers/linux-tpm](https://github.com/jay0lee/dpop-signers/tree/main/linux-tpm) |
-| `windows-certstore` | Windows Certificate Store / TPM 2.0 CNG (PCP) | [dpop-signers/windows-certstore](https://github.com/jay0lee/dpop-signers/tree/main/windows-certstore) |
-| `macos-secureenclave` | Apple Silicon Secure Enclave (`sc_auth` CTK / Keychain) | [dpop-signers/macos-secureenclave](https://github.com/jay0lee/dpop-signers/tree/main/macos-secureenclave) |
-| `yubikey` | YubiKey 5 PIV slot (`9c`, `9a`, `9d`, `9e`) | [dpop-signers/yubikey](https://github.com/jay0lee/dpop-signers/tree/main/yubikey) |
-| `pkcs11` | Any PKCS#11 HSM / smart card via RFC 7512 URI | [dpop-signers/pkcs11](https://github.com/jay0lee/dpop-signers/tree/main/pkcs11) |
-| `fido2-previewsign` | FIDO2 / CTAP 2.3 `previewSign` authenticator | [dpop-signers/fido2-previewsign](https://github.com/jay0lee/dpop-signers/tree/main/fido2-previewsign) |
-| `software` | Pre-existing PEM private key (CI / local dev only) | ES256 or RS256 PEM file |
-
-> **Supported OIDC algorithms:** GCP Static-JWKS OIDC WIF supports **`ES256`** (ECDSA P-256, recommended) and **`RS256`** (RSA 2048+).
-
-## Installation
-
-### Pre-built releases (Linux / macOS)
+**Linux / macOS:**
 
 ```bash
 bash <(curl -s -S -L https://raw.githubusercontent.com/jay0lee/wif-bunker/main/packaging/install.sh)
 ```
 
-### Windows
+**Windows:**
 
-Download and run `wif-bunker-VERSION-windows-x86_64-setup.exe` (or `wif-bunker-VERSION-windows-arm64-setup.exe` for Windows on ARM) from [Releases](https://github.com/jay0lee/wif-bunker/releases).
+Download and run the installer for your architecture (`windows-x86_64-setup.exe` or `windows-arm64-setup.exe`) from [Releases](https://github.com/jay0lee/wif-bunker/releases).
 
-### From source (Python 3.10+)
+**From source (Python 3.10+):**
 
 ```bash
-# On Linux, install system libs for tpm2-pytss / pyscard first:
+# On Linux, install system libraries for TPM and smart card support first:
 # sudo apt install libpcsclite-dev libtss2-dev swig pkg-config
 
 pip install git+https://github.com/jay0lee/wif-bunker.git
 ```
 
-## Quick Start
+### 2. Create a hardware key (once)
 
-### 1. Provision a hardware key (once)
+Follow the short setup guide for your hardware in the table above to create a non-exportable P-256 (`ES256`, recommended) or RSA-2048+ (`RS256`) key.
 
-Follow the short guide for your hardware in [jay0lee/dpop-signers](https://github.com/jay0lee/dpop-signers) (for example, a persistent ES256 handle `0x81000001` in Linux TPM 2.0, a PIV key in YubiKey slot `9c`, a Windows Cert Store TPM key, or a macOS Secure Enclave CTK identity).
+### 3. Connect your hardware to Google Cloud
 
-### 2. Bind your key to GCP Static-JWKS OIDC WIF
+Run `wif-bunker setup` to link your hardware key to a Google Cloud project and service account:
 
 ```bash
-# Example: Linux TPM 2.0 handle 0x81000001
+# Linux TPM (example handle 0x81000001)
 wif-bunker setup \
   --signer linux-tpm --tpm-handle 0x81000001 \
   --create-project my-wif-project --gcp-folder 123456789
 
-# Example: YubiKey PIV slot 9c
+# YubiKey (example slot 9c)
 wif-bunker setup \
   --signer yubikey --yubikey-slot 9c \
   --use-project my-wif-project
 
-# Example: Windows Cert Store (TPM CNG)
+# Windows TPM / Certificate Store
 wif-bunker setup \
   --signer windows-certstore --windows-subject "WIF Bunker" \
   --use-project my-wif-project
 
-# Example: macOS Secure Enclave
+# macOS Secure Enclave
 wif-bunker setup \
   --signer macos-secureenclave --macos-label "WIF Bunker" \
   --use-project my-wif-project
 ```
 
-This creates the GCP WIF pool, uploads your key's public JWK as a Static-JWKS OIDC provider (no external IdP is ever contacted by Google), configures IAM bindings (Service Account impersonation by default, or `--no-service-account` for direct WIF), writes `bunker.json` and a ready-to-use executable `adc.json` (`0600`), and verifies the full exchange end-to-end.
+`wif-bunker setup` signs you into Google Cloud once in your browser to configure everything automatically:
+1. Creates a Workload Identity Pool and uploads your hardware's **public** key to Google Cloud.
+2. Connects it to a Google Cloud service account (or skips the service account if you pass `--no-service-account`).
+3. Writes `bunker.json` (your local config) and `adc.json` (a ready-to-use Google Cloud credentials file), then runs a live test to confirm everything works.
 
-To rotate keys in place without creating or soft-deleting providers, reuse the same pool, provider, and subject:
+### 4. Use your credentials
+
+Set the two environment variables printed at the end of `setup`:
+
+```bash
+export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1
+export GOOGLE_APPLICATION_CREDENTIALS=/path/to/adc.json
+```
+
+Not sure if your current shell is wired up? Run `wif-bunker status` at any time — it inspects your active shell credentials, verifies live authentication with Google Cloud, and prints the exact commands to run if any environment variables are missing.
+
+Any tool or library that supports Google Cloud Application Default Credentials now authenticates using your hardware key automatically:
+
+```python
+import google.auth
+
+credentials, project = google.auth.default()
+```
+
+### Rotating to a new hardware key
+
+Need to replace a YubiKey or rotate a TPM key? Re-run `wif-bunker setup` pointing at your existing pool, provider, and service account to update the public key in place:
 
 ```bash
 wif-bunker setup \
@@ -103,54 +123,74 @@ wif-bunker setup \
   --subject my-host
 ```
 
-### 3. Use Immediately (Daemon-less Executable ADC Mode — Default)
+## Two Ways to Run
 
-`wif-bunker setup` writes `adc.json` automatically with a 1-hour JWT cache (`.wif-bunker-jwt-cache.json`), so you can authenticate right away with no background daemon and only **1 hardware sign per hour**:
+WIF Bunker supports two ways for your apps to get short-lived Google Cloud tokens. Most people can stick with the default.
 
-```bash
-export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1
-export GOOGLE_APPLICATION_CREDENTIALS=/path/to/adc.json
-```
+### Default: On-demand mode (no background service)
 
-```python
-import google.auth
+Ready to use immediately after `wif-bunker setup`. Whenever an app needs credentials, Google's auth library runs `wif-bunker sign-jwt`, which asks your hardware to sign a proof once per hour and caches it in `.wif-bunker-jwt-cache.json`.
 
-credentials, project = google.auth.default()
-# Uses stock google-auth — zero custom patches, zero mTLS, no local HTTP port!
-```
+- **Best for:** Everyday CLI use, cron jobs, scripts, and Windows machines where running a local web server may trigger firewall or antivirus prompts.
+- **Customization:** Pass `--jwt-lifetime` or `--executable-cache-file` to `setup` (or `--no-adc` if you only want `bunker.json`).
 
-Customize the JWT lifetime with `--jwt-lifetime` or the cache path with `--executable-cache-file` (or pass `--no-adc` if you only want `bunker.json`).
+### Optional: Local caching agent (`wif-bunker agent`)
 
-### Optional: High-Concurrency Caching Agent Mode
-
-For heavy multi-process workloads (e.g. parallel GAM DwD loops) where you want to cache the final Google access token in RAM across processes and skip STS/IAM round-trips:
+If you run shell scripts that spawn hundreds of separate short-lived processes per minute (or prefer RAM-only token caching with no cached JWT file on disk), you can run WIF Bunker's backup local agent:
 
 ```bash
 wif-bunker agent --config bunker.json
 ```
 
-The agent binds `127.0.0.1:<ephemeral-port>` (or a fixed `--port` for systemd/launchd/Windows Service), creates a `0600` per-session shared secret, temporarily updates `adc.json` to point at `127.0.0.1` (and automatically restores your executable `adc.json` when stopped), and caches minted Google access tokens **in RAM only**. Standard ADC clients only need `GOOGLE_APPLICATION_CREDENTIALS=/path/to/adc.json` (no `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES` required).
+The agent listens on `127.0.0.1` (authenticated with a private per-session secret), writes a **separate** `adc-agent.json` file (leaving your default `adc.json` untouched), and keeps the final Google Cloud access token cached **in memory only**. Point clients at `GOOGLE_APPLICATION_CREDENTIALS=/path/to/adc-agent.json` (`GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES` is not required while using the agent).
 
-## CLI Reference
+## How It Works
 
-| Command | Description |
+Under the hood, WIF Bunker uses standard Google Cloud features with no custom servers or modified Google libraries:
+
+```mermaid
+flowchart LR
+    App["Your App or CLI\n(Python, gcloud, GAM, Terraform)"]
+    ADC["Google Auth Library\n(reads adc.json)"]
+    Bunker["WIF Bunker\n+ Hardware Key\n(TPM / YubiKey / Secure Enclave)"]
+    GCP["Google Cloud\n(Workload Identity Federation\n+ Service Account)"]
+
+    App -->|"Needs access token"| ADC
+    ADC -->|"1. Request signed proof\n(once per hour)"| Bunker
+    Bunker -->|"2. Short-lived signed token\n(private key stays in hardware)"| ADC
+    ADC -->|"3. Exchange proof for\n1-hour Google access token"| GCP
+    GCP -->|"4. Temporary Google\nCloud access token"| App
+```
+
+Here are the moving parts and Google's documentation if you'd like to dig deeper:
+
+1. **Google Cloud [Workload Identity Federation](https://cloud.google.com/iam/docs/workload-identity-federation):** Instead of storing a service account private key on your machine, you tell Google Cloud to trust your hardware's *public* key by uploading it as a static key set on an [OIDC provider](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-providers). Because the public key is uploaded directly to Google, Google never needs to reach back out to any external identity server.
+2. **Hardware proof (`bunker.json`):** When credentials are needed, WIF Bunker asks your hardware chip to sign a small, short-lived identity token (`JWT`). Your `bunker.json` file only stores your Google Cloud resource names, the public key, and the pointer to your hardware slot/handle — never a private key.
+3. **[Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) (`adc.json`):** `adc.json` is a standard [Google Cloud external account configuration file](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds) that tells Google's client libraries how to get that signed proof (either by running `wif-bunker sign-jwt` on demand, or by calling `wif-bunker agent` on `127.0.0.1`).
+4. **Short-lived [Service Account Impersonation](https://cloud.google.com/iam/docs/impersonating-service-accounts):** Google's Security Token Service verifies the hardware signature against the pinned public key and issues a temporary 1-hour access token for your service account.
+
+## Command Reference
+
+| Command | What it does |
 |---|---|
-| `wif-bunker setup` | Bind a pre-existing hardware key to a GCP Static-JWKS OIDC WIF Provider and write `bunker.json` |
-| `wif-bunker agent` | Run the foreground localhost token-caching agent (`POST /v1/token`, `GET /health`) |
-| `wif-bunker sign-jwt` | Mint a signed OIDC JWT and print Google Pluggable Auth v1 JSON to stdout |
-| `wif-bunker status` | Inspect `bunker.json`, probe running agent `/health`, and test live OIDC STS → GCP API |
-| `wif-bunker attest` | Run read-only hardware attestation (`tpm2_certify` / Windows PCP / YubiKey PIV `f9`) |
-| `wif-bunker versions` | Print version info, installed `dpop-signers` backends, environment variables, and system info |
+| `wif-bunker setup` | Link a hardware key to Google Cloud and create `bunker.json` and `adc.json` |
+| `wif-bunker status` | Check active shell ADC, print missing env vars, and test live Google Cloud auth |
+| `wif-bunker agent` | Run the optional backup localhost token-caching agent (writes `adc-agent.json`) |
+| `wif-bunker sign-jwt` | Ask your hardware key to sign a short-lived token (called automatically by `adc.json`) |
+| `wif-bunker attest` | Optionally verify cryptographic proof that a key lives in genuine TPM or YubiKey hardware |
+| `wif-bunker versions` | Show installed version, available hardware signers, and system info |
 
-Run `wif-bunker <command> --help` for full options on each subcommand.
+Run `wif-bunker <command> --help` to see all flags for any command.
 
-## Security Model
+## Security & Trust
 
-- **Zero key material on disk:** Private keys remain inside your hardware module; `bunker.json` contains only public JWK metadata, GCP resource names, and the hardware locator.
-- **No external IdP:** Uploading static `jwksJson` on the GCP OIDC provider instructs Google STS to validate signatures locally against your pinned public key without making outbound calls to `issuerUri`.
-- **RAM-only token caching:** `wif-bunker agent` keeps Google access tokens strictly in memory. Its localhost `/v1/token` endpoint validates a per-session 256-bit secret (`0600` file, preferably in `$XDG_RUNTIME_DIR`) using constant-time `hmac.compare_digest`.
-- **Read-only attestation:** `wif-bunker attest` verifies TPM 2.0 EK chains / `TPM2_Certify` / Windows PCP creation properties / YubiKey PIV `f9` chains against bundled manufacturer root CAs without modifying keys.
-- **Build provenance:** Release binaries are signed, notarized (macOS), code-signed (Windows), and include SLSA build provenance attestations (`gh attestation verify`).
+- **Private keys stay in hardware:** Neither `bunker.json` nor `adc.json` contains private key material.
+- **No external identity provider to secure or host:** Google validates signatures directly against the public key uploaded during `setup`.
+- **Optional hardware attestation:** Admins who want cryptographic proof that a key was generated inside a genuine TPM chip or YubiKey (not a software copy) can run `wif-bunker attest`. See [docs/attestation-overview.md](docs/attestation-overview.md) for details.
+- **Memory-only agent cache:** When using `wif-bunker agent`, Google access tokens are cached only in RAM and the localhost endpoint requires a per-session 256-bit secret stored with `0600` permissions.
+- **Signed releases:** Official binaries are signed and notarized (macOS), code-signed (Windows), and published with GitHub SLSA build provenance (`gh attestation verify`).
+
+> **Looking for the older X.509 / mTLS engine (`hardmTLS`)?** It has been preserved in its own standalone repository at [jay0lee/hardmtls](https://github.com/jay0lee/hardmtls).
 
 ## License
 

@@ -33,9 +33,9 @@ from typing import Any
 
 import requests
 
-from wif_bunker.config import DEFAULT_AGENT_REFRESH_MARGIN_SECONDS, BunkerConfig
+from wif_bunker.config import DEFAULT_AGENT_ADC_FILE, DEFAULT_AGENT_REFRESH_MARGIN_SECONDS, BunkerConfig
 from wif_bunker.oidc import build_agent_adc_config, mint_google_access_token
-from wif_bunker.utils import write_secure_file
+from wif_bunker.utils import format_env_cmd, write_secure_file
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +257,7 @@ def start_agent(
     signer: Any,
     *,
     port: int = 0,
-    adc_path: Path | str = "adc.json",
+    adc_path: Path | str = DEFAULT_AGENT_ADC_FILE,
     secret_path: Path | str | None = None,
     refresh_margin_seconds: int = DEFAULT_AGENT_REFRESH_MARGIN_SECONDS,
     eager_warm: bool = False,
@@ -312,7 +312,7 @@ def run_agent_foreground(
     signer: Any,
     *,
     port: int = 0,
-    adc_path: Path | str = "adc.json",
+    adc_path: Path | str = DEFAULT_AGENT_ADC_FILE,
     secret_path: Path | str | None = None,
     refresh_margin_seconds: int = DEFAULT_AGENT_REFRESH_MARGIN_SECONDS,
     eager_warm: bool = False,
@@ -342,7 +342,7 @@ def run_agent_foreground(
         logger.info("  Identity:        Direct WIF (no service account)")
     logger.info("")
     logger.info("Point standard ADC clients at this agent:")
-    logger.info("  export GOOGLE_APPLICATION_CREDENTIALS=%s", resolved_adc)
+    logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(resolved_adc)))
     logger.info("Press Ctrl+C to stop.")
     logger.info("=" * 70)
 

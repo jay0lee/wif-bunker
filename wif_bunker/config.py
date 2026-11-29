@@ -19,6 +19,10 @@ DEFAULT_OIDC_JWT_LIFETIME_SECONDS = 60  # Short-lived in-RAM assertion for agent
 DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS = 3600  # 1-hour assertion for executable mode (1 HW sign/hr)
 DEFAULT_AGENT_REFRESH_MARGIN_SECONDS = 300  # Refresh 5 min before 1-hour expiry
 
+# Default ADC filenames (kept separate so executable & agent modes never clash)
+DEFAULT_EXECUTABLE_ADC_FILE = "adc.json"
+DEFAULT_AGENT_ADC_FILE = "adc-agent.json"
+
 # Algorithms supported by GCP Workload Identity Federation OIDC static JWKS
 SUPPORTED_OIDC_ALGORITHMS = ("ES256", "RS256")
 
@@ -35,7 +39,9 @@ SIGNER_TYPES = (
 
 __all__ = [
     "API_RETRY_TIMEOUT_SECONDS",
+    "DEFAULT_AGENT_ADC_FILE",
     "DEFAULT_AGENT_REFRESH_MARGIN_SECONDS",
+    "DEFAULT_EXECUTABLE_ADC_FILE",
     "DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS",
     "DEFAULT_OIDC_JWT_LIFETIME_SECONDS",
     "LRO_TIMEOUT_SECONDS",

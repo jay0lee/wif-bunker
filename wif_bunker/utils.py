@@ -6,6 +6,7 @@ import ctypes
 import logging
 import os
 import re
+import shlex
 import sys
 import time
 from collections.abc import Callable
@@ -100,6 +101,13 @@ def redact_tokens(text: str) -> str:
     for pattern in _TOKEN_PATTERNS:
         text = pattern.sub(rf"\g<1>{_REDACTED}\g<3>" if pattern.groups == 3 else rf"\g<1>{_REDACTED}", text)
     return text
+
+
+def format_env_cmd(name: str, value: str) -> str:
+    """Return a copy-pasteable shell command to set *name* to *value*."""
+    if sys.platform == "win32":
+        return f'$env:{name}="{value}"'
+    return f"export {name}={shlex.quote(value)}"
 
 
 def yubikey_not_found_hint() -> str:

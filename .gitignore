@@ -1,6 +1,7 @@
 # Runtime generated files
 bunker.json
 adc.json
+adc-agent.json
 .adc-verify.json
 .wif-bunker-jwt-cache.json
 .wif-bunker-secret-*

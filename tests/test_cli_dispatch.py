@@ -17,9 +17,12 @@ from wif_bunker.utils import preflight_check_write_access
 class TestSubcommandDispatch:
     @patch("wif_bunker.cli._run_status")
     def test_status_subcommand(self, mock_status):
-        with patch("sys.argv", ["wif-bunker", "status", "--config", "b.json", "--adc-file", "a.json"]):
+        with patch(
+            "sys.argv",
+            ["wif-bunker", "status", "--config", "b.json", "--adc-file", "a.json", "--agent-adc-file", "ag.json"],
+        ):
             _main_impl()
-        mock_status.assert_called_once_with(config_path="b.json", adc_path="a.json")
+        mock_status.assert_called_once_with(config_path="b.json", adc_path="a.json", agent_adc_path="ag.json")
 
     @patch("wif_bunker.cli._run_all_versions")
     def test_versions_subcommand(self, mock_versions):
@@ -82,6 +85,7 @@ class TestSubcommandDispatch:
             _main_impl()
         mock_run_agent.assert_called_once()
         assert mock_run_agent.call_args.kwargs["port"] == 8765
+        assert mock_run_agent.call_args.kwargs["adc_path"] == "adc-agent.json"
         assert mock_run_agent.call_args.kwargs["eager_warm"] is True
 
     def test_sign_jwt_subcommand_json_and_raw(self, tmp_path, sample_bunker_config, capsys):
