@@ -26,14 +26,15 @@ from wif_bunker.config import (
     SIGNER_TYPES,
     BunkerConfig,
     WorkloadConfig,
+    default_config_dir,
+    resolve_config_path,
 )
 from wif_bunker.gcp_client import GCPClient
 from wif_bunker.modes import (
     _classify_adc_file,
     _probe_agent_endpoint,
-    _run_all_versions,
-    _run_attest,
     _run_status,
+    _run_version,
 )
 from wif_bunker.oidc import (
     build_executable_adc_config,
@@ -248,7 +249,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser with subcommands."""
     parser = argparse.ArgumentParser(
         prog="wif-bunker",
-        description="WIF Bunker — Pure-Python Hardware-Backed OIDC Workload Identity Federation for GCP",
+        description="WIF Bunker — Hardware-backed Google Cloud service account credentials",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging.")
@@ -256,11 +257,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--no-redact",
         action="store_true",
         help="Disable redaction of credentials in log output (local debugging only).",
-    )
-    parser.add_argument(
-        "--all-versions",
-        action="store_true",
-        help="Print all version info, signer availability, environment variables, and system details.",
     )
 
     common = argparse.ArgumentParser(add_help=False)
@@ -330,7 +326,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     gcp_group.add_argument("--client-secrets-file", metavar="FILE", help="Custom Desktop OAuth client_secrets.json.")
 
     out_grp = p_setup.add_argument_group("Output options")
-    out_grp.add_argument("--config", default="bunker.json", help="Path to write bunker.json (default: bunker.json).")
+    out_grp.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Path to write bunker.json "
+            "(default: ~/.config/wif-bunker/bunker.json, or %APPDATA%\\wif-bunker\\bunker.json)."
+        ),
+    )
     out_grp.add_argument(
         "--adc-file",
         default=None,
@@ -374,72 +377,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Skip the post-setup live STS + agent ADC verification step.",
     )
 
-    # ── agent ──
-    p_agent = subparsers.add_parser(
-        "agent",
-        parents=[common],
-        help="Run the optional localhost token-caching agent (writes adc-agent.json).",
-    )
-    p_agent.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
-    p_agent.add_argument(
-        "--adc-file",
-        default=None,
-        help=f"Path to write/update agent ADC config (default: {DEFAULT_AGENT_ADC_FILE} alongside --config).",
-    )
-    p_agent.add_argument(
-        "--port",
-        type=int,
-        default=0,
-        help="TCP port on 127.0.0.1 to bind (default: 0 = OS-assigned ephemeral port).",
-    )
-    p_agent.add_argument(
-        "--secret-file",
-        help="Explicit path for the 0600 per-session secret file (default: $XDG_RUNTIME_DIR or alongside adc.json).",
-    )
-    p_agent.add_argument(
-        "--refresh-margin",
-        type=int,
-        default=DEFAULT_AGENT_REFRESH_MARGIN_SECONDS,
-        help=(
-            f"Refresh cached tokens when fewer than N seconds remain (default: {DEFAULT_AGENT_REFRESH_MARGIN_SECONDS})."
-        ),
-    )
-    p_agent.add_argument(
-        "--warm",
-        action="store_true",
-        help="Pre-mint and cache the default cloud-platform access token immediately on startup.",
-    )
-
-    # ── sign-jwt ──
-    p_sign = subparsers.add_parser(
-        "sign-jwt",
-        parents=[common],
-        help="Mint a signed OIDC JWT and print Google Pluggable Auth JSON (for daemon-less executable ADC).",
-    )
-    p_sign.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
-    p_sign.add_argument(
-        "--lifetime",
-        type=int,
-        default=DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS,
-        help=f"OIDC JWT validity in seconds (default: {DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS}).",
-    )
-    p_sign.add_argument(
-        "--output-file",
-        help="Optional cache file path to also write the Pluggable Auth JSON response (mode 0600).",
-    )
-    p_sign.add_argument(
-        "--raw",
-        action="store_true",
-        help="Print only the compact JWT string instead of the Pluggable Auth JSON envelope.",
-    )
-
     # ── env ──
     p_env = subparsers.add_parser(
         "env",
         parents=[common],
         help='Print shell commands to enable WIF Bunker ADC (e.g. eval "$(wif-bunker env)").',
     )
-    p_env.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
+    p_env.add_argument(
+        "--config", default=None, help="Path to bunker.json (default: standard config dir or ./bunker.json)."
+    )
     p_env.add_argument(
         "--adc-file",
         default=None,
@@ -481,9 +427,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_status = subparsers.add_parser(
         "status",
         parents=[common],
-        help="Inspect bunker.json, active shell ADC environment, and verify live OIDC STS authentication.",
+        help="Inspect bunker.json, active shell ADC environment, and verify live Google Cloud auth.",
     )
-    p_status.add_argument("--config", default="bunker.json", help="Path to bunker.json (default: bunker.json).")
+    p_status.add_argument(
+        "--config", default=None, help="Path to bunker.json (default: standard config dir or ./bunker.json)."
+    )
     p_status.add_argument(
         "--adc-file",
         default=None,
@@ -495,25 +443,71 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Path to optional agent ADC config (default: {DEFAULT_AGENT_ADC_FILE} alongside --adc-file).",
     )
 
-    # ── attest ──
-    p_attest = subparsers.add_parser(
-        "attest",
+    # ── agent ──
+    p_agent = subparsers.add_parser(
+        "agent",
         parents=[common],
-        help="Run read-only hardware attestation on a pre-existing TPM 2.0 key or YubiKey PIV slot.",
+        help="Run the optional localhost token-caching agent (writes adc-agent.json).",
     )
-    p_attest.add_argument("--config", help="Optional path to bunker.json to infer the target hardware key.")
-    p_attest.add_argument("--output-dir", metavar="DIR", help="Directory to write attestation artifacts & report.")
-    p_attest.add_argument("--tpm-handle", help="Linux TPM 2.0 persistent handle to certify (e.g. 0x81000001).")
-    p_attest.add_argument("--use-yubikey", action="store_true", help="Attest a YubiKey PIV slot.")
-    p_attest.add_argument("--yubikey-slot", default="9c", choices=["9a", "9c", "9d", "9e"], help="YubiKey PIV slot.")
-    p_attest.add_argument("--yubikey-serial", type=int, help="YubiKey serial number.")
-    p_attest.add_argument("--windows-subject", help="Windows Cert Store subject CN to attest.")
+    p_agent.add_argument(
+        "--config", default=None, help="Path to bunker.json (default: standard config dir or ./bunker.json)."
+    )
+    p_agent.add_argument(
+        "--adc-file",
+        default=None,
+        help=f"Path to write/update agent ADC config (default: {DEFAULT_AGENT_ADC_FILE} alongside --config).",
+    )
+    p_agent.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="TCP port on 127.0.0.1 to bind (default: 0 = OS-assigned ephemeral port).",
+    )
+    p_agent.add_argument(
+        "--secret-file",
+        help="Explicit path for the 0600 per-session secret file (default: $XDG_RUNTIME_DIR or alongside adc.json).",
+    )
+    p_agent.add_argument(
+        "--refresh-margin",
+        type=int,
+        default=DEFAULT_AGENT_REFRESH_MARGIN_SECONDS,
+        help=(
+            f"Refresh cached tokens when fewer than N seconds remain (default: {DEFAULT_AGENT_REFRESH_MARGIN_SECONDS})."
+        ),
+    )
+    p_agent.add_argument(
+        "--warm",
+        action="store_true",
+        help="Pre-mint and cache the default cloud-platform access token immediately on startup.",
+    )
 
-    # ── versions ──
+    # ── version (plus hidden 'versions' alias for backwards compatibility) ──
     subparsers.add_parser(
-        "versions",
+        "version",
         parents=[common],
-        help="Print version info, signer availability, environment variables, and system details.",
+        help="Print detailed version, signer backend, and system diagnostics.",
+    )
+    subparsers.add_parser("versions", parents=[common])
+
+    # ── sign-jwt (internal Pluggable Auth helper invoked by adc.json; hidden from top-level --help) ──
+    p_sign = subparsers.add_parser("sign-jwt", parents=[common])
+    p_sign.add_argument(
+        "--config", default=None, help="Path to bunker.json (default: standard config dir or ./bunker.json)."
+    )
+    p_sign.add_argument(
+        "--lifetime",
+        type=int,
+        default=DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS,
+        help=f"OIDC JWT validity in seconds (default: {DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS}).",
+    )
+    p_sign.add_argument(
+        "--output-file",
+        help="Optional cache file path to also write the Pluggable Auth JSON response (mode 0600).",
+    )
+    p_sign.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print only the compact JWT string instead of the Pluggable Auth JSON envelope.",
     )
 
     return parser
@@ -606,7 +600,11 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
         parser.error("--issuer-uri must start with 'https://'.")
 
     signer_cfg = _signer_config_from_args(args, parser)
-    bunker_path = Path(args.config).resolve()
+    bunker_path = resolve_config_path(args.config, for_setup=True).resolve()
+    try:
+        bunker_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except PermissionError:
+        pass
     preflight_check_write_access(bunker_path.parent)
 
     # Step 1: Load the user's pre-existing hardware key & build JWKS
@@ -732,16 +730,21 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     logger.info("WIF Bunker OIDC Setup Complete!")
     if args.write_executable_adc:
         logger.info("")
-        logger.info("Ready to use immediately (executable ADC — default, 1 HW sign/hour):")
+        logger.info("Ready to use immediately (1 HW sign/hour):")
+        if sys.platform == "win32":
+            logger.info("  wif-bunker env | Invoke-Expression")
+        else:
+            logger.info('  eval "$(wif-bunker env)"')
+            if bunker_path.parent == default_config_dir().resolve():
+                logger.info("  (Tip: add that line to ~/.bashrc or ~/.zshrc so new shells pick it up automatically)")
+        logger.info("")
+        logger.info("Or set the environment variables manually:")
         logger.info("  %s", format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"))
         logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path)))
-        logger.info("")
-        logger.info("Optional backup caching agent (writes separate %s):", DEFAULT_AGENT_ADC_FILE)
-        logger.info("  wif-bunker agent --config %s", bunker_path)
     else:
         logger.info("")
-        logger.info("Start the backup caching agent to generate %s (1 HW sign/hour):", DEFAULT_AGENT_ADC_FILE)
-        logger.info("  wif-bunker agent --config %s", bunker_path)
+        logger.info("Generate adc.json and print shell exports anytime with:")
+        logger.info("  wif-bunker env")
     logger.info("=" * 70)
 
 
@@ -777,7 +780,7 @@ def _cmd_env(args: argparse.Namespace) -> None:
         print(format_unset_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", shell=args.shell))
         return
 
-    bunker_path = Path(args.config).resolve()
+    bunker_path = resolve_config_path(args.config, for_setup=False).resolve()
     if args.agent:
         adc_path = Path(args.adc_file).resolve() if args.adc_file else bunker_path.parent / DEFAULT_AGENT_ADC_FILE
         kind, adc_cfg = _classify_adc_file(adc_path)
@@ -812,7 +815,7 @@ def _cmd_env(args: argparse.Namespace) -> None:
 
 def _cmd_agent(args: argparse.Namespace) -> None:
     """Execute ``wif-bunker agent``."""
-    bunker_path = Path(args.config).resolve()
+    bunker_path = resolve_config_path(args.config, for_setup=False).resolve()
     bunker_cfg = BunkerConfig.load(bunker_path)
     signer = load_signer(bunker_cfg.signer)
     adc_path = Path(args.adc_file) if args.adc_file else bunker_path.parent / DEFAULT_AGENT_ADC_FILE
@@ -829,7 +832,8 @@ def _cmd_agent(args: argparse.Namespace) -> None:
 
 def _cmd_sign_jwt(args: argparse.Namespace) -> None:
     """Execute ``wif-bunker sign-jwt`` (daemon-less pluggable auth executable)."""
-    bunker_cfg = BunkerConfig.load(args.config)
+    bunker_path = resolve_config_path(args.config, for_setup=False).resolve()
+    bunker_cfg = BunkerConfig.load(bunker_path)
     signer = load_signer(bunker_cfg.signer)
 
     jwt_str, exp = mint_oidc_jwt(
@@ -850,22 +854,6 @@ def _cmd_sign_jwt(args: argparse.Namespace) -> None:
     if args.output_file:
         write_secure_file(Path(args.output_file), serialized + "\n")
     print(serialized)
-
-
-def _cmd_attest(args: argparse.Namespace) -> None:
-    """Execute ``wif-bunker attest``."""
-    config = WorkloadConfig()
-    if args.tpm_handle:
-        config.linux_tpm_handle = int(args.tpm_handle, 0)
-        config.workload_cn = f"tpm:{config.linux_tpm_handle:#010x}"
-    if args.use_yubikey:
-        config.use_yubikey = True
-        config.yubikey_slot = args.yubikey_slot
-        config.yubikey_serial = args.yubikey_serial
-    if args.windows_subject:
-        config.workload_cn = args.windows_subject
-
-    _run_attest(config, output_dir=args.output_dir, bunker_config_path=args.config)
 
 
 def _main_impl() -> None:
@@ -898,8 +886,8 @@ def _main_impl() -> None:
     if args.no_redact:
         set_redaction(False)
 
-    if args.all_versions or args.command == "versions":
-        _run_all_versions()
+    if args.command in ("version", "versions"):
+        _run_version()
         return
 
     if args.command == "setup":
@@ -912,8 +900,6 @@ def _main_impl() -> None:
         _cmd_sign_jwt(args)
     elif args.command == "status":
         _run_status(config_path=args.config, adc_path=args.adc_file, agent_adc_path=args.agent_adc_file)
-    elif args.command == "attest":
-        _cmd_attest(args)
     else:
         parser.print_help()
 

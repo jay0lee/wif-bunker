@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import stat
 import sys
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from wif_bunker.config import SIGNER_TYPES, SUPPORTED_OIDC_ALGORITHMS, BunkerConfig, WorkloadConfig
+from wif_bunker.config import (
+    SIGNER_TYPES,
+    SUPPORTED_OIDC_ALGORITHMS,
+    BunkerConfig,
+    WorkloadConfig,
+    default_config_dir,
+    resolve_config_path,
+)
 
 
 def test_workload_config_defaults():
@@ -17,8 +26,39 @@ def test_workload_config_defaults():
     assert config.provider_id.startswith("bunker-oidc-prov-")
     assert config.issuer_uri == f"https://wif-bunker.internal/{config.provider_id}"
     assert config.subject == config.workload_cn
-    assert config.yubikey_slot == "9c"
-    assert config.windows_store_location == "current_user"
+
+
+def test_default_config_dir_and_resolve(monkeypatch, tmp_path):
+    # Explicit env override wins everywhere
+    monkeypatch.setenv("WIF_BUNKER_CONFIG_DIR", str(tmp_path / "override-cfg"))
+    assert default_config_dir() == tmp_path / "override-cfg"
+
+    # Platform defaults when WIF_BUNKER_CONFIG_DIR is unset
+    monkeypatch.delenv("WIF_BUNKER_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    with patch("sys.platform", "linux"):
+        assert default_config_dir().as_posix().endswith("/.config/wif-bunker")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        assert default_config_dir() == tmp_path / "xdg" / "wif-bunker"
+    with patch("sys.platform", "win32"):
+        monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+        assert default_config_dir() == tmp_path / "Roaming" / "wif-bunker"
+
+    # resolve_config_path precedence: explicit > CWD (read-only) > default_config_dir
+    cfg_dir = tmp_path / "std-cfg"
+    monkeypatch.setenv("WIF_BUNKER_CONFIG_DIR", str(cfg_dir))
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    assert resolve_config_path("/custom/bunker.json") == Path("/custom/bunker.json")
+    assert resolve_config_path(None, for_setup=False) == cfg_dir / "bunker.json"
+    assert resolve_config_path(None, for_setup=True) == cfg_dir / "bunker.json"
+
+    # Local ./bunker.json in CWD takes precedence for read commands, but NOT for setup
+    (work / "bunker.json").write_text("{}", encoding="utf-8")
+    assert resolve_config_path(None, for_setup=False) == work / "bunker.json"
+    assert resolve_config_path(None, for_setup=True) == cfg_dir / "bunker.json"
 
 
 def test_workload_config_subject_setter():

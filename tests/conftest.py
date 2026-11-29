@@ -9,6 +9,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from wif_bunker.config import BunkerConfig, WorkloadConfig
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_config_dir(monkeypatch, tmp_path):
+    """Ensure unit tests never read or write the host user's real ~/.config/wif-bunker."""
+    monkeypatch.setenv("WIF_BUNKER_CONFIG_DIR", str(tmp_path / ".isolated-wif-bunker"))
+
+
 @pytest.fixture
 def sample_config():
     config = WorkloadConfig()

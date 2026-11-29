@@ -52,5 +52,11 @@ class TestCliArgumentParsing:
             main()
         out = capsys.readouterr().out
         assert "setup" in out
+        assert "env" in out
+        assert "status" in out
         assert "agent" in out
-        assert "sign-jwt" in out
+        assert "version" in out
+        # Plumbing / legacy aliases stay hidden from top-level help
+        assert "sign-jwt" not in out
+        assert "attest" not in out
+        assert "--all-versions" not in out

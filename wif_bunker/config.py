@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,9 +21,36 @@ DEFAULT_OIDC_JWT_LIFETIME_SECONDS = 60  # Short-lived in-RAM assertion for agent
 DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS = 3600  # 1-hour assertion for executable mode (1 HW sign/hr)
 DEFAULT_AGENT_REFRESH_MARGIN_SECONDS = 300  # Refresh 5 min before 1-hour expiry
 
-# Default ADC filenames (kept separate so executable & agent modes never clash)
+# Default config & ADC filenames (kept separate so executable & agent modes never clash)
+DEFAULT_CONFIG_FILENAME = "bunker.json"
 DEFAULT_EXECUTABLE_ADC_FILE = "adc.json"
 DEFAULT_AGENT_ADC_FILE = "adc-agent.json"
+
+
+def default_config_dir() -> Path:
+    """Return the platform-appropriate default WIF Bunker config directory."""
+    override = os.environ.get("WIF_BUNKER_CONFIG_DIR")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
+        return Path(appdata) / "wif-bunker"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "wif-bunker"
+    return Path.home() / ".config" / "wif-bunker"
+
+
+def resolve_config_path(config_arg: str | Path | None = None, *, for_setup: bool = False) -> Path:
+    """Resolve ``bunker.json`` from ``--config``, CWD (if present), or default config dir."""
+    if config_arg is not None:
+        return Path(config_arg).expanduser()
+    if not for_setup:
+        cwd_cfg = Path.cwd() / DEFAULT_CONFIG_FILENAME
+        if cwd_cfg.exists():
+            return cwd_cfg
+    return default_config_dir() / DEFAULT_CONFIG_FILENAME
+
 
 # Algorithms supported by GCP Workload Identity Federation OIDC static JWKS
 SUPPORTED_OIDC_ALGORITHMS = ("ES256", "RS256")
@@ -41,6 +70,7 @@ __all__ = [
     "API_RETRY_TIMEOUT_SECONDS",
     "DEFAULT_AGENT_ADC_FILE",
     "DEFAULT_AGENT_REFRESH_MARGIN_SECONDS",
+    "DEFAULT_CONFIG_FILENAME",
     "DEFAULT_EXECUTABLE_ADC_FILE",
     "DEFAULT_EXECUTABLE_JWT_LIFETIME_SECONDS",
     "DEFAULT_OIDC_JWT_LIFETIME_SECONDS",
@@ -50,6 +80,8 @@ __all__ = [
     "SUPPORTED_OIDC_ALGORITHMS",
     "BunkerConfig",
     "WorkloadConfig",
+    "default_config_dir",
+    "resolve_config_path",
 ]
 
 
@@ -145,26 +177,19 @@ class BunkerConfig:
 
 @dataclass
 class WorkloadConfig:
-    """Runtime configuration for setup and attestation commands."""
+    """Runtime configuration for ``wif-bunker setup``."""
 
     sa_name: str = "bunker-wif-sa"
     pool_id: str = "bunker-wif-pool"
     provider_id: str = field(init=False)
     suffix: str = field(default_factory=lambda: str(int(time.time())))
     project_id: str = field(init=False)
-    workload_cn: str = field(init=False)  # Also used as OIDC JWT `sub` and attestation label
+    workload_cn: str = field(init=False)  # OIDC JWT `sub` claim
     issuer_uri: str = field(init=False)
 
     # Signer selection & locator parameters
     signer_type: str | None = None
     signer_params: dict[str, Any] = field(default_factory=dict)
-
-    # Attestation-specific optional targets
-    use_yubikey: bool = False
-    yubikey_serial: int | None = None
-    yubikey_slot: str = "9c"
-    linux_tpm_handle: int | None = None
-    windows_store_location: str = "current_user"
 
     def __post_init__(self) -> None:
         self.project_id = f"bunker-wif-{self.suffix}"

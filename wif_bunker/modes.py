@@ -1,4 +1,4 @@
-"""Alternate CLI modes: status, attest, and versions."""
+"""Diagnostic CLI modes: status and version."""
 
 from __future__ import annotations
 
@@ -17,79 +17,19 @@ from typing import Any
 import requests
 
 from wif_bunker import __version__
-from wif_bunker.attestation import generate_attestation, print_attestation_summary, write_attestation_report
 from wif_bunker.config import (
     DEFAULT_AGENT_ADC_FILE,
+    DEFAULT_CONFIG_FILENAME,
     DEFAULT_EXECUTABLE_ADC_FILE,
     BunkerConfig,
-    WorkloadConfig,
+    default_config_dir,
+    resolve_config_path,
 )
 from wif_bunker.oidc import mint_google_access_token, verify_project_access
 from wif_bunker.signers import load_signer
 from wif_bunker.utils import SYM_CHECK, SYM_CROSS, SYM_WARN, format_env_cmd
 
 logger = logging.getLogger(__name__)
-
-
-def _default_attest_dir() -> str:
-    """Return the platform-appropriate default attestation output directory."""
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-        return str(Path(base) / "wif-bunker" / "attestation")
-    return str(Path.home() / ".config" / "wif-bunker" / "attestation")
-
-
-def _run_attest(
-    config: WorkloadConfig,
-    output_dir: str | None = None,
-    bunker_config_path: str | None = None,
-) -> None:
-    """Run read-only hardware attestation on a pre-existing hardware key."""
-    target_dir = output_dir or _default_attest_dir()
-    logger.info("=== Hardware Key Attestation ===")
-
-    # If bunker.json exists (or --config was passed), inherit key locator details
-    cfg_path = Path(bunker_config_path) if bunker_config_path else Path.cwd() / "bunker.json"
-    if cfg_path.exists():
-        try:
-            bunker_cfg = BunkerConfig.load(cfg_path)
-            signer_cfg = bunker_cfg.signer
-            stype = signer_cfg.get("type", "")
-            if stype == "linux-tpm" and config.linux_tpm_handle is None and signer_cfg.get("handle"):
-                raw = signer_cfg["handle"]
-                config.linux_tpm_handle = int(raw, 0) if isinstance(raw, str) else int(raw)
-                config.workload_cn = f"tpm:{config.linux_tpm_handle:#010x}"
-                logger.info("  Loaded Linux TPM handle 0x%08x from %s", config.linux_tpm_handle, cfg_path)
-            elif stype == "yubikey" and not config.use_yubikey:
-                config.use_yubikey = True
-                if signer_cfg.get("slot"):
-                    config.yubikey_slot = str(signer_cfg["slot"])
-                if signer_cfg.get("serial") is not None:
-                    config.yubikey_serial = int(signer_cfg["serial"])
-                logger.info("  Loaded YubiKey slot %s from %s", config.yubikey_slot, cfg_path)
-            elif stype == "windows-certstore":
-                if signer_cfg.get("subject"):
-                    config.workload_cn = str(signer_cfg["subject"])
-                if signer_cfg.get("thumbprint"):
-                    config.signer_params["thumbprint"] = str(signer_cfg["thumbprint"])
-                if signer_cfg.get("store_location"):
-                    config.windows_store_location = str(signer_cfg["store_location"])
-                logger.info("  Loaded Windows certstore subject '%s' from %s", config.workload_cn, cfg_path)
-            elif stype == "macos-secureenclave" and signer_cfg.get("label"):
-                config.workload_cn = str(signer_cfg["label"])
-                logger.info("  Loaded macOS Secure Enclave label '%s' from %s", config.workload_cn, cfg_path)
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning("  Could not load %s for attestation hints: %s", cfg_path, exc)
-
-    logger.info("  Output directory: %s", target_dir)
-    logger.info("")
-
-    report = generate_attestation(config)
-    write_attestation_report(report, Path(target_dir))
-    print_attestation_summary(report)
-
-    logger.info("")
-    logger.info("Attestation artifacts written to: %s", target_dir)
 
 
 _ADC_KIND_LABELS: dict[str, str] = {
@@ -316,7 +256,7 @@ def _run_status(
     """Show current WIF Bunker OIDC configuration status and run live token verification."""
     logger.info("=== WIF Bunker Status ===")
 
-    bunker_file = Path(config_path) if config_path else Path.cwd() / "bunker.json"
+    bunker_file = resolve_config_path(config_path, for_setup=False)
     exec_adc_file = Path(adc_path) if adc_path else bunker_file.resolve().parent / DEFAULT_EXECUTABLE_ADC_FILE
     agent_adc_file = Path(agent_adc_path) if agent_adc_path else exec_adc_file.resolve().parent / DEFAULT_AGENT_ADC_FILE
 
@@ -394,7 +334,7 @@ def _run_status(
         logger.error("OIDC/API:  %s %s", SYM_CROSS, exc)
 
 
-def _run_all_versions() -> None:
+def _run_version() -> None:
     """Print comprehensive version, signer availability, environment, and system info."""
 
     def _safe_version(module_name: str) -> str:
@@ -420,7 +360,6 @@ def _run_all_versions() -> None:
 
     print("\nCore Dependencies")
     print(f"  cryptography:      {_safe_version('cryptography')}")
-    print(f"  pyOpenSSL:         {_safe_version('OpenSSL')}")
     print(f"  google-auth:       {_safe_version('google.auth')}")
     print(f"  google.auth.dpop:  {_safe_version('google.auth.dpop')}")
     print(f"  requests:          {_safe_version('requests')}")
@@ -464,9 +403,10 @@ def _run_all_versions() -> None:
     print(f"  Machine:           {platform.machine()}")
     print(f"  Architecture:      {struct.calcsize('P') * 8}-bit")
 
-    print("\nConfig Files")
-    for fname in ("bunker.json", DEFAULT_EXECUTABLE_ADC_FILE, DEFAULT_AGENT_ADC_FILE):
-        fpath = Path.cwd() / fname
+    cfg_dir = resolve_config_path(None, for_setup=False).resolve().parent
+    print(f"\nConfig Directory ({cfg_dir}, default: {default_config_dir()})")
+    for fname in (DEFAULT_CONFIG_FILENAME, DEFAULT_EXECUTABLE_ADC_FILE, DEFAULT_AGENT_ADC_FILE):
+        fpath = cfg_dir / fname
         if fpath.exists():
             print(f"  {SYM_CHECK} {fname} ({fpath.stat().st_size} bytes)")
         else:

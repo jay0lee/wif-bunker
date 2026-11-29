@@ -1,4 +1,4 @@
-"""Tests for wif_bunker.modes (status, attest, versions)."""
+"""Tests for wif_bunker.modes (status and version)."""
 
 from __future__ import annotations
 
@@ -9,34 +9,16 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from wif_bunker.attestation.base import AttestationReport
-from wif_bunker.config import WorkloadConfig
 from wif_bunker.modes import (
     _check_agent_health,
     _classify_adc_file,
-    _default_attest_dir,
     _describe_jwt_cache,
     _gcloud_adc_path,
     _report_shell_adc_status,
-    _run_all_versions,
-    _run_attest,
     _run_status,
+    _run_version,
 )
 from wif_bunker.utils import format_env_cmd, format_unset_env_cmd
-
-
-class TestDefaultAttestDir:
-    @patch("sys.platform", "win32")
-    def test_windows_path(self, monkeypatch):
-        monkeypatch.setenv("LOCALAPPDATA", "/fake/appdata")
-        result = _default_attest_dir()
-        assert "wif-bunker" in result
-        assert "attestation" in result
-
-    @patch("sys.platform", "linux")
-    def test_non_windows_path(self):
-        result = _default_attest_dir()
-        assert ".config/wif-bunker/attestation" in result.replace("\\", "/")
 
 
 class TestCheckAgentHealth:
@@ -341,26 +323,13 @@ class TestRunStatusSuccess:
         assert "Active (WIF Bunker executable ADC" in caplog.text
 
 
-class TestRunAttestMacosHint:
-    @patch("wif_bunker.modes.generate_attestation")
-    def test_loads_macos_label_from_bunker_json(self, mock_attest, tmp_path, sample_bunker_config):
-        sample_bunker_config.signer = {"type": "macos-secureenclave", "label": "my-se-key"}
-        bunker_file = tmp_path / "bunker.json"
-        sample_bunker_config.save(bunker_file)
-
-        mock_attest.return_value = AttestationReport(platform="macos-se", supported=False, hardware_type="SE")
-        cfg = WorkloadConfig()
-        _run_attest(cfg, output_dir=str(tmp_path / "out"), bunker_config_path=str(bunker_file))
-        assert cfg.workload_cn == "my-se-key"
-
-
-class TestRunAllVersions:
+class TestRunVersion:
     def test_prints_core_sections(self, monkeypatch, tmp_path, capsys):
         monkeypatch.chdir(tmp_path)
         (tmp_path / "bunker.json").write_text("{}", encoding="utf-8")
         monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "adc.json"))
 
-        _run_all_versions()
+        _run_version()
         out = capsys.readouterr().out
         assert "WIF Bunker" in out
         assert "Core Dependencies" in out
@@ -368,6 +337,7 @@ class TestRunAllVersions:
         assert "GOOGLE_APPLICATION_CREDENTIALS" in out
         assert "bunker.json" in out
         assert "adc.json" in out
+        assert "pyOpenSSL" not in out
 
     def test_frozen_linux_no_env_vars_and_broken_module(self, monkeypatch, tmp_path, capsys):
         monkeypatch.chdir(tmp_path)
@@ -392,7 +362,7 @@ class TestRunAllVersions:
             return orig_import(name, *args, **kwargs)
 
         with patch("wif_bunker.modes.importlib.import_module", side_effect=flaky_import):
-            _run_all_versions()
+            _run_version()
 
         out = capsys.readouterr().out
         assert "PyInstaller bundle" in out

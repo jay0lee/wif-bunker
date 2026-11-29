@@ -6,7 +6,6 @@ requires-python = ">=3.10"
 dependencies = [
     "requests>=2.31",
     "cryptography>=44.0",
-    "pyOpenSSL>=24.0",
     "google-auth @ git+https://github.com/jay0lee/google-cloud-python.git@main#subdirectory=packages/google-auth",
     "dpop-signer-yubikey @ git+https://github.com/jay0lee/dpop-signers.git#subdirectory=yubikey",
     "dpop-signer-pkcs11 @ git+https://github.com/jay0lee/dpop-signers.git#subdirectory=pkcs11",
@@ -29,10 +28,7 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["wif_bunker", "wif_bunker.attestation"]
-
-[tool.setuptools.package-data]
-"wif_bunker.attestation" = ["roots/**/*.pem"]
+packages = ["wif_bunker"]
 
 [project.scripts]
 wif-bunker = "wif_bunker.cli:main"
@@ -84,7 +80,7 @@ source = ["wif_bunker"]
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 90
+fail_under = 95
 exclude_lines = [
     "pragma: no cover",
     "def _oauth_user_token",

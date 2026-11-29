@@ -161,11 +161,11 @@ jobs:
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             dist/wif-bunker/wif-bunker.exe --version
             dist/wif-bunker/wif-bunker.exe --help
-            dist/wif-bunker/wif-bunker.exe versions
+            dist/wif-bunker/wif-bunker.exe version
           else
             dist/wif-bunker/wif-bunker --version
             dist/wif-bunker/wif-bunker --help
-            dist/wif-bunker/wif-bunker versions
+            dist/wif-bunker/wif-bunker version
           fi
 
 

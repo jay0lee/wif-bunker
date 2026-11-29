@@ -88,24 +88,21 @@ wif-bunker setup \
 `wif-bunker setup` signs you into Google Cloud once in your browser to configure everything automatically:
 1. Creates a Workload Identity Pool and uploads your hardware's **public** key to Google Cloud.
 2. Connects it to a Google Cloud service account (or skips the service account if you pass `--no-service-account`).
-3. Writes `bunker.json` (your local config) and `adc.json` (a ready-to-use Google Cloud credentials file), then runs a live test to confirm everything works.
+3. Saves `bunker.json` and `adc.json` in `~/.config/wif-bunker/` (`%APPDATA%\wif-bunker\` on Windows), then runs a live test to confirm everything works.
 
 ### 4. Use your credentials
 
-Print the exact environment variables for your config at any time — or apply them straight into your current shell:
+Apply the environment variables into your current shell from any directory:
 
 ```bash
-# Inspect what to set (also generates adc.json from bunker.json if missing):
-wif-bunker env
-
-# Or apply them directly into bash / zsh:
+# Apply in bash / zsh (or add this line to ~/.bashrc or ~/.zshrc to persist across shells):
 eval "$(wif-bunker env)"
 
 # On Windows PowerShell:
 wif-bunker env | Invoke-Expression
 ```
 
-You can also run `wif-bunker status` at any time to verify which credentials your shell is currently using and test live authentication with Google Cloud.
+*(Run `wif-bunker env` by itself if you just want to inspect the exact `export` lines, or `wif-bunker status` to verify which credentials your shell is using and test live Google Cloud authentication.)*
 
 Any tool or library that supports Google Cloud Application Default Credentials now authenticates using your hardware key automatically:
 
@@ -179,13 +176,11 @@ Here are the moving parts and Google's documentation if you'd like to dig deeper
 
 | Command | What it does |
 |---|---|
-| `wif-bunker setup` | Link a hardware key to Google Cloud and create `bunker.json` and `adc.json` |
-| `wif-bunker env` | Print (or `eval`) the shell environment variables needed for your current config |
+| `wif-bunker setup` | Link a hardware key to Google Cloud and save `bunker.json` and `adc.json` |
+| `wif-bunker env` | Print (or `eval`) the shell environment variables needed for your config |
 | `wif-bunker status` | Check active shell ADC, print missing env vars, and test live Google Cloud auth |
 | `wif-bunker agent` | Run the optional backup localhost token-caching agent (writes `adc-agent.json`) |
-| `wif-bunker sign-jwt` | Ask your hardware key to sign a short-lived token (called automatically by `adc.json`) |
-| `wif-bunker attest` | Optionally verify cryptographic proof that a key lives in genuine TPM or YubiKey hardware |
-| `wif-bunker versions` | Show installed version, available hardware signers, and system info |
+| `wif-bunker version` | Show installed version, available hardware signers, and system diagnostics |
 
 Run `wif-bunker <command> --help` to see all flags for any command.
 
@@ -193,7 +188,6 @@ Run `wif-bunker <command> --help` to see all flags for any command.
 
 - **Private keys stay in hardware:** Neither `bunker.json` nor `adc.json` contains private key material.
 - **No external identity provider to secure or host:** Google validates signatures directly against the public key uploaded during `setup`.
-- **Optional hardware attestation:** Admins who want cryptographic proof that a key was generated inside a genuine TPM chip or YubiKey (not a software copy) can run `wif-bunker attest`. See [docs/attestation-overview.md](docs/attestation-overview.md) for details.
 - **Memory-only agent cache:** When using `wif-bunker agent`, Google access tokens are cached only in RAM and the localhost endpoint requires a per-session 256-bit secret stored with `0600` permissions.
 - **Signed releases:** Official binaries are signed and notarized (macOS), code-signed (Windows), and published with GitHub SLSA build provenance (`gh attestation verify`).
 

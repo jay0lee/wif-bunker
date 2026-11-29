@@ -201,10 +201,10 @@ jobs:
           tar -xzf artifact/*.tar.gz
           chmod +x wif-bunker/wif-bunker
 
-      - name: "Diagnostic: wif-bunker versions"
+      - name: "Diagnostic: wif-bunker version"
         run: |
           WIF_CMD="${{ inputs.wif_bunker_cmd || '${PYTHON} -m wif_bunker' }}"
-          $WIF_CMD versions
+          $WIF_CMD version
 
       # ── Baseline ADC verification ──
       - name: "ADC Baseline: GHA CI service account"
@@ -486,29 +486,6 @@ jobs:
             echo "::error::Accidentally used GHA CI SA"
             exit 1
           fi
-
-      # ── Test 5: Read-only hardware attestation ──
-      - name: "Test wif-bunker attest (read-only hardware attestation)"
-        run: |
-          WIF_CMD="${{ inputs.wif_bunker_cmd || '${PYTHON} -m wif_bunker' }}"
-          ATTEST_DIR="$RUNNER_TEMP/attest-out"
-          mkdir -p "$ATTEST_DIR"
-          $WIF_CMD attest --config "$RUNNER_TEMP/bunker.json" --output-dir "$ATTEST_DIR"
-
-          test -f "$ATTEST_DIR/attestation_report.json"
-          test -f "$ATTEST_DIR/attestation_report.txt"
-
-          "${PYTHON}" - "$ATTEST_DIR/attestation_report.json" "${{ matrix.self_hosted || 'false' }}" <<'PYEOF'
-          import json, sys
-          report = json.load(open(sys.argv[1], encoding="utf-8"))
-          is_hw = sys.argv[2] == "true"
-          print(f"Attestation: platform={report['platform']} {report['checks_passed']}/{report['checks_total']} passed")
-          assert report["checks_total"] > 0
-          if is_hw:
-              assert report["checks_passed"] == report["checks_total"], (
-                  f"Hardware attestation failed: {report['checks_passed']}/{report['checks_total']}"
-              )
-          PYEOF
 
       # ── Cleanup hardware / cert store (GCP static resources stay intact!) ──
       - name: "Cleanup self-hosted hardware"

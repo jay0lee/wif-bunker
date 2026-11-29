@@ -25,47 +25,13 @@ class TestSubcommandDispatch:
             _main_impl()
         mock_status.assert_called_once_with(config_path="b.json", adc_path="a.json", agent_adc_path="ag.json")
 
-    @patch("wif_bunker.cli._run_all_versions")
-    def test_versions_subcommand(self, mock_versions):
+    @patch("wif_bunker.cli._run_version")
+    def test_version_and_hidden_versions_subcommand(self, mock_version):
+        with patch("sys.argv", ["wif-bunker", "version"]):
+            _main_impl()
         with patch("sys.argv", ["wif-bunker", "versions"]):
             _main_impl()
-        mock_versions.assert_called_once()
-
-    @patch("wif_bunker.cli._run_all_versions")
-    def test_all_versions_flag(self, mock_versions):
-        with patch("sys.argv", ["wif-bunker", "--all-versions"]):
-            _main_impl()
-        mock_versions.assert_called_once()
-
-    @patch("wif_bunker.cli._run_attest")
-    def test_attest_subcommand_flags(self, mock_attest, tmp_path):
-        with patch(
-            "sys.argv",
-            [
-                "wif-bunker",
-                "attest",
-                "--tpm-handle",
-                "0x81000001",
-                "--output-dir",
-                str(tmp_path),
-            ],
-        ):
-            _main_impl()
-        cfg = mock_attest.call_args[0][0]
-        assert cfg.linux_tpm_handle == 0x81000001
-        assert mock_attest.call_args.kwargs["output_dir"] == str(tmp_path)
-
-    @patch("wif_bunker.cli._run_attest")
-    def test_attest_yubikey_flags(self, mock_attest):
-        with patch(
-            "sys.argv",
-            ["wif-bunker", "attest", "--use-yubikey", "--yubikey-slot", "9a", "--yubikey-serial", "12345"],
-        ):
-            _main_impl()
-        cfg = mock_attest.call_args[0][0]
-        assert cfg.use_yubikey is True
-        assert cfg.yubikey_slot == "9a"
-        assert cfg.yubikey_serial == 12345
+        assert mock_version.call_count == 2
 
     @patch("wif_bunker.cli.run_agent_foreground")
     def test_agent_subcommand(self, mock_run_agent, tmp_path, sample_bunker_config):

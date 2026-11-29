@@ -374,8 +374,31 @@ class TestSignerArgBuildingAndMiscCli:
 
         assert os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") == "/orig/creds.json"
 
-    @patch("wif_bunker.cli._run_attest")
-    def test_attest_windows_subject_flag(self, mock_attest):
-        with patch("sys.argv", ["wif-bunker", "attest", "--windows-subject", "WinCN"]):
+    @patch("wif_bunker.cli.GCPClient")
+    def test_setup_defaults_to_standard_config_dir(self, mock_gcp_cls, tmp_path, monkeypatch, sample_software_pem_file):
+        cfg_dir = tmp_path / "user-config-dir"
+        monkeypatch.setenv("WIF_BUNKER_CONFIG_DIR", str(cfg_dir))
+        mock_client = MagicMock()
+        mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
+        mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
+        mock_client.ensure_project.return_value = "123456"
+        mock_client.setup_wif_infrastructure.return_value = ("sa@my-proj.iam.gserviceaccount.com", "bunker-prov")
+
+        with patch(
+            "sys.argv",
+            [
+                "wif-bunker",
+                "setup",
+                "--software-key-file",
+                str(sample_software_pem_file),
+                "--use-project",
+                "my-proj",
+                "--use-pool",
+                "my-pool",
+                "--skip-verify",
+            ],
+        ):
             _main_impl()
-        assert mock_attest.call_args.args[0].workload_cn == "WinCN"
+
+        assert (cfg_dir / "bunker.json").exists()
+        assert (cfg_dir / "adc.json").exists()
