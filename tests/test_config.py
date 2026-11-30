@@ -15,6 +15,7 @@ from wif_bunker.config import (
     BunkerConfig,
     WorkloadConfig,
     default_config_dir,
+    infer_project_from_sa_email,
     resolve_config_path,
 )
 
@@ -22,10 +23,19 @@ from wif_bunker.config import (
 def test_workload_config_defaults():
     config = WorkloadConfig()
     assert config.pool_id == "bunker-wif-pool"
-    assert config.sa_name == "bunker-wif-sa"
+    assert config.project_id == ""
     assert config.provider_id.startswith("bunker-oidc-prov-")
     assert config.issuer_uri == f"https://wif-bunker.internal/{config.provider_id}"
     assert config.subject == config.workload_cn
+
+
+def test_infer_project_from_sa_email():
+    assert infer_project_from_sa_email("gam-sa@my-cool-proj-123.iam.gserviceaccount.com") == "my-cool-proj-123"
+    assert infer_project_from_sa_email("  bot@alpha-beta-01.iam.gserviceaccount.com  ") == "alpha-beta-01"
+    assert infer_project_from_sa_email("123456789-compute@developer.gserviceaccount.com") is None
+    assert infer_project_from_sa_email("not-an-email") is None
+    assert infer_project_from_sa_email("") is None
+    assert infer_project_from_sa_email(None) is None
 
 
 def test_default_config_dir_and_resolve(monkeypatch, tmp_path):

@@ -10,7 +10,6 @@ import types
 from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
 
 from wif_bunker.cli import _main_impl
 from wif_bunker.interactive import (
@@ -264,39 +263,63 @@ class TestInteractivePromptsAndEndToEnd:
             monkeypatch.delenv(k, raising=False)
         monkeypatch.setenv("CLOUDSDK_CONFIG", "/nonexistent/gcloud")
 
-        # Branch 1: existing project (with empty retry) + existing SA email (with invalid retry)
-        args1 = argparse.Namespace(
-            use_project=None,
-            create_project=None,
-            use_service_account=None,
-            create_service_account=None,
+        # Branch 1: project inferred automatically from --service-account -> zero prompts!
+        args_inferred = argparse.Namespace(
+            project=None,
+            service_account="gam@inferred-proj.iam.gserviceaccount.com",
             no_service_account=False,
         )
-        inputs1 = iter(
-            ["1", "", "my-existing-proj", "2", "not-an-email", "gam@my-existing-proj.iam.gserviceaccount.com"]
-        )
-        prompted = prompt_gcp_targets(
-            args1, default_generated_project_id="bunker-wif-1", input_fn=lambda _: next(inputs1)
-        )
-        assert prompted is True
-        assert args1.use_project == "my-existing-proj"
-        assert args1.use_service_account == "gam@my-existing-proj.iam.gserviceaccount.com"
+        prompt_gcp_targets(args_inferred, MagicMock(), input_fn=lambda _: pytest.fail("should not prompt"))
+        assert args_inferred.project == "inferred-proj"
 
-        # Branch 2: create new project (default) + no service account ('3')
-        args2 = argparse.Namespace(
-            use_project=None,
-            create_project=None,
-            use_service_account=None,
-            create_service_account=None,
-            no_service_account=False,
-        )
-        inputs2 = iter(["2", "", "3"])
-        prompted2 = prompt_gcp_targets(
-            args2, default_generated_project_id="bunker-wif-2", input_fn=lambda _: next(inputs2)
-        )
-        assert prompted2 is False
-        assert args2.create_project == "bunker-wif-2"
-        assert args2.no_service_account is True
+        # Branch 2: listed projects + listed SAs -> pick default project + pick SA [1]
+        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-two")
+        client1 = MagicMock()
+        client1.list_projects.return_value = [("proj-one", "One"), ("proj-two", "Two")]
+        client1.list_service_accounts.return_value = [("sa1@proj-two.iam.gserviceaccount.com", "SA One")]
+        args1 = argparse.Namespace(project=None, service_account=None, no_service_account=False)
+        prompt_gcp_targets(args1, client1, input_fn=lambda _: "")
+        assert args1.project == "proj-two"
+        assert args1.service_account == "sa1@proj-two.iam.gserviceaccount.com"
+
+        # Branch 3: listed projects -> select manual [2] (with empty retry), listed SAs -> select manual [2] (with bad email retry)
+        monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+        client2 = MagicMock()
+        client2.list_projects.return_value = [("proj-one", "proj-one")]
+        client2.list_service_accounts.return_value = [("sa1@proj-one.iam.gserviceaccount.com", "")]
+        args2 = argparse.Namespace(project=None, service_account=None, no_service_account=False)
+        inputs2 = iter(["2", "", "manual-proj", "2", "bad-email", "gam@manual-proj.iam.gserviceaccount.com"])
+        prompt_gcp_targets(args2, client2, input_fn=lambda _: next(inputs2))
+        assert args2.project == "manual-proj"
+        assert args2.service_account == "gam@manual-proj.iam.gserviceaccount.com"
+
+        # Branch 4: listed SAs -> select --no-service-account [3]
+        args3 = argparse.Namespace(project="proj-one", service_account=None, no_service_account=False)
+        prompt_gcp_targets(args3, client2, input_fn=lambda _: "3")
+        assert args3.no_service_account is True
+
+        # Branch 5: empty list_projects & empty list_service_accounts -> manual SA [1] and --no-service-account [2]
+        empty_client = MagicMock()
+        empty_client.list_projects.return_value = []
+        empty_client.list_service_accounts.return_value = []
+        args4 = argparse.Namespace(project=None, service_account=None, no_service_account=False)
+        inputs4 = iter(["locked-proj", "1", "bot@locked-proj.iam.gserviceaccount.com"])
+        prompt_gcp_targets(args4, empty_client, input_fn=lambda _: next(inputs4))
+        assert args4.project == "locked-proj"
+        assert args4.service_account == "bot@locked-proj.iam.gserviceaccount.com"
+
+        args5 = argparse.Namespace(project="locked-proj", service_account=None, no_service_account=False)
+        prompt_gcp_targets(args5, empty_client, input_fn=lambda _: "2")
+        assert args5.no_service_account is True
+
+    def test_stderr_input_when_stdout_redirected(self, capsys):
+        from wif_bunker.interactive import _stderr_input
+
+        fake_stdout = MagicMock()
+        fake_stdout.isatty.return_value = False
+        with patch("sys.stdout", fake_stdout), patch("builtins.input", return_value="y"):
+            assert _stderr_input("Confirm? ") == "y"
+        assert capsys.readouterr().err == "Confirm? "
 
     @patch("wif_bunker.cli.GCPClient")
     def test_zero_flag_interactive_setup_end_to_end(
@@ -313,14 +336,12 @@ class TestInteractivePromptsAndEndToEnd:
         mock_client = MagicMock()
         mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
         mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
-        mock_client.ensure_project.return_value = "123456"
-        # Simulate restricted user getting 403 on best-effort enable_apis (should be tolerated!)
-        resp_403 = MagicMock(status_code=403, text="Forbidden")
-        mock_client.enable_apis.side_effect = requests.exceptions.HTTPError("403", response=resp_403)
-        mock_client.setup_wif_infrastructure.return_value = (
-            "bunker-wif-sa@detected-proj.iam.gserviceaccount.com",
-            "bunker-prov-1",
-        )
+        mock_client.list_projects.return_value = [("detected-proj", "Detected Project")]
+        mock_client.list_service_accounts.return_value = [
+            ("bunker-wif-sa@detected-proj.iam.gserviceaccount.com", "Bunker SA")
+        ]
+        mock_client.get_project_number.return_value = "123456"
+        mock_client.setup_wif_infrastructure.return_value = "bunker-prov-1"
 
         discovered = [
             DiscoveredKey(
@@ -328,7 +349,7 @@ class TestInteractivePromptsAndEndToEnd:
                 signer_cfg={"type": "software", "key_file": str(sample_software_pem_file)},
             )
         ]
-        # User presses Enter on every prompt: accept key [Y], existing project [1], default project, default SA [1]
+        # User presses Enter on every prompt: accept key [Y], default project [1], default SA [1]
         with (
             patch("wif_bunker.cli._is_interactive", return_value=True),
             patch("wif_bunker.interactive.discover_hardware_keys", return_value=discovered),

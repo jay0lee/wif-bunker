@@ -315,7 +315,7 @@ def _run_status(
         logger.error("Signer:    %s %s", SYM_CROSS, exc)
         return
 
-    # Live OIDC JWT → STS → SA token exchange + project API check
+    # Live OIDC JWT → STS → SA token exchange + best-effort project API check
     try:
         token, expiry = mint_google_access_token(
             bunker_cfg,
@@ -324,8 +324,19 @@ def _run_status(
         )
         logger.info("OIDC STS:  %s Token minted successfully (expires epoch=%d)", SYM_CHECK, expiry)
 
-        proj_data = verify_project_access(token, bunker_cfg.project_id, timeout=15)
-        logger.info("GCP API:   %s Project call succeeded (%s)", SYM_CHECK, proj_data.get("name", ""))
+        try:
+            proj_data = verify_project_access(token, bunker_cfg.project_id, timeout=15)
+            logger.info("GCP API:   %s Project call succeeded (%s)", SYM_CHECK, proj_data.get("name", ""))
+        except requests.exceptions.HTTPError as proj_exc:
+            if proj_exc.response is not None and proj_exc.response.status_code == 403:
+                logger.info(
+                    "GCP API:   %s Token valid (principal lacks resourcemanager.projects.get on %s "
+                    "— expected for least-privilege SAs)",
+                    SYM_CHECK,
+                    bunker_cfg.project_id,
+                )
+            else:
+                raise
     except requests.exceptions.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "?"
         body = exc.response.text[:300] if exc.response is not None else str(exc)

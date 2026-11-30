@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
+import types
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -19,6 +21,7 @@ import requests
 from wif_bunker.utils import (
     _CleanFormatter,
     _supports_unicode,
+    persist_env_vars,
     redact_tokens,
     set_redaction,
     with_retries,
@@ -225,3 +228,84 @@ class TestRedactionAndHints:
     def test_yubikey_not_found_hint_per_platform(self, plat, expected):
         with patch("sys.platform", plat):
             assert expected in yubikey_not_found_hint()
+
+
+class TestPersistEnvVars:
+    def test_posix_rc_file_write_idempotent_and_unset(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setenv("SHELL", "/bin/zsh")
+        with patch("sys.platform", "darwin"), patch("pathlib.Path.home", return_value=fake_home):
+            rc = fake_home / ".zshrc"
+            rc.write_text("# existing line\nexport PATH=/usr/local/bin:$PATH\n", encoding="utf-8")
+            loc = persist_env_vars(
+                {
+                    "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES": "1",
+                    "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/adc.json",
+                }
+            )
+            assert loc == str(rc)
+            content1 = rc.read_text(encoding="utf-8")
+            assert "# >>> wif-bunker >>>" in content1
+            assert "export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1" in content1
+            assert "# existing line" in content1
+
+            # Second write replaces block in-place instead of duplicating
+            persist_env_vars({"GOOGLE_APPLICATION_CREDENTIALS": "/tmp/adc2.json"})
+            content2 = rc.read_text(encoding="utf-8")
+            assert content2.count("# >>> wif-bunker >>>") == 1
+            assert "/tmp/adc2.json" in content2
+            assert "/tmp/adc.json" not in content2
+
+            # Unset removes the block cleanly while preserving user lines
+            persist_env_vars({"GOOGLE_APPLICATION_CREDENTIALS": ""}, unset=True)
+            content3 = rc.read_text(encoding="utf-8")
+            assert "# >>> wif-bunker >>>" not in content3
+            assert "# existing line" in content3
+
+        # Unset on file that only had wif-bunker block leaves empty file
+        only_rc = tmp_path / "bashrc"
+        persist_env_vars({"FOO": "bar"}, rc_file=only_rc)
+        persist_env_vars({"FOO": ""}, unset=True, rc_file=only_rc)
+        assert only_rc.read_text(encoding="utf-8") == ""
+
+    def test_windows_winreg_persist_and_unset(self):
+        reg_store: dict[str, str] = {}
+        fake_key = MagicMock()
+        fake_key.__enter__ = MagicMock(return_value=fake_key)
+        fake_key.__exit__ = MagicMock(return_value=False)
+
+        def set_val(_k, name, _res, _typ, val):
+            reg_store[name] = val
+
+        def del_val(_k, name):
+            if name not in reg_store:
+                raise FileNotFoundError(name)
+            del reg_store[name]
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=1,
+            KEY_SET_VALUE=2,
+            REG_SZ=1,
+            OpenKey=MagicMock(return_value=fake_key),
+            SetValueEx=set_val,
+            DeleteValue=del_val,
+        )
+        mock_ctypes = MagicMock()
+        mock_ctypes.windll.user32.SendMessageTimeoutW.side_effect = AttributeError("headless")
+
+        with (
+            patch("sys.platform", "win32"),
+            patch.dict(sys.modules, {"winreg": fake_winreg}),
+            patch("wif_bunker.utils.ctypes", mock_ctypes),
+        ):
+            loc = persist_env_vars({"GOOGLE_APPLICATION_CREDENTIALS": r"C:\Users\me\adc.json"})
+            assert "HKCU\\Environment" in loc
+            assert reg_store["GOOGLE_APPLICATION_CREDENTIALS"] == r"C:\Users\me\adc.json"
+
+            # Unset removes existing key and ignores missing key
+            persist_env_vars(
+                {"GOOGLE_APPLICATION_CREDENTIALS": "", "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES": ""},
+                unset=True,
+            )
+            assert reg_store == {}

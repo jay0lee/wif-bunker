@@ -76,33 +76,12 @@ def test_wait_for_wif_resource_404():
         assert res == {"state": "ACTIVE"}
 
 
-def test_ensure_project_with_folder():
+def test_get_project_number():
     with patch.object(GCPClient, "_oauth_user_token", return_value="tok"):
         client = GCPClient()
 
-    resp_404 = _mock_response(404)
-
-    def mock_api_call(method, url, json_payload=None):
-        if method == "GET" and "v1/projects/" in url and "retry" not in url:
-            raise requests.exceptions.HTTPError(response=resp_404)
-        if method == "POST":
-            assert json_payload["parent"]["id"] == "folder123"
-            return {"name": "op1"}
-        return {"projectNumber": "123"}
-
-    with patch.object(client, "_api_call", side_effect=mock_api_call), patch.object(client, "_wait_for_lro"):
-        with patch.object(client, "_api_call_with_retry", return_value={"projectNumber": "123"}):
-            res = client.ensure_project("test-proj", folder="folder123")
-            assert res == "123"
-
-
-def test_enable_apis():
-    with patch.object(GCPClient, "_oauth_user_token", return_value="tok"):
-        client = GCPClient()
-
-    with patch.object(client, "_api_call_with_retry", return_value={"name": "op1"}):
-        with patch.object(client, "_wait_for_lro"):
-            client.enable_apis("123", ["api1"])
+    with patch.object(client, "_api_call", return_value={"projectNumber": "123"}):
+        assert client.get_project_number("test-proj") == "123"
 
 
 def test_setup_wif_infrastructure():
@@ -113,18 +92,15 @@ def test_setup_wif_infrastructure():
     config.pool_id = "pool1"
     config.provider_id = "bunker-oidc-prov-1"
     config.project_id = "proj1"
-    config.sa_name = "sa1"
     config.issuer_uri = "https://wif-bunker.internal/bunker-oidc-prov-1"
 
     jwks = {"keys": [{"kty": "EC", "crv": "P-256", "x": "aa", "y": "bb", "alg": "ES256", "kid": "k1", "use": "sig"}]}
 
-    with patch.object(client, "_api_call_with_retry", return_value={"name": "op", "email": "sa@x.com"}) as mock_call:
+    with patch.object(client, "_api_call_with_retry", return_value={"name": "op"}) as mock_call:
         with patch.object(client, "_wait_for_lro"):
             with patch.object(client, "_wait_for_wif_resource"):
-                sa_email, prov_id = client.setup_wif_infrastructure(config, "123", jwks, False, True)
-                assert sa_email == "sa@x.com"
+                prov_id = client.setup_wif_infrastructure(config, "123", jwks, reuse_pool=False, reuse_provider=False)
                 assert prov_id == "bunker-oidc-prov-1"
-                # Verify static-JWKS OIDC provider payload was sent
                 prov_calls = [
                     c for c in mock_call.call_args_list if "providers?workloadIdentityPoolProviderId" in c[0][1]
                 ]
@@ -139,14 +115,9 @@ def test_apply_iam_bindings():
     with patch.object(GCPClient, "_oauth_user_token", return_value="tok"):
         client = GCPClient()
 
-    config = MagicMock()
-    config.project_id = "proj1"
-
     with patch.object(client, "_api_call_with_retry", return_value={"bindings": []}):
-        client.apply_iam_bindings(config, "123", "cn1", "pool1", "sa@x.com", True)
-
-        # Test reuse case
-        client.apply_iam_bindings(config, "123", "cn1", "pool1", None, False)
+        client.apply_iam_bindings("123", "cn1", "pool1", sa_email="sa@x.com")
+        client.apply_iam_bindings("123", "cn1", "pool1", sa_email=None)
 
 
 class TestGCPClientAdcErrorsAndProviderEdgeCases:
@@ -181,9 +152,7 @@ class TestGCPClientAdcErrorsAndProviderEdgeCases:
         cfg.pool_id = "pool"
         cfg.provider_id = "prov"
         with pytest.raises(requests.exceptions.HTTPError):
-            client.setup_wif_infrastructure(
-                cfg, "123", {"keys": []}, reuse_pool=True, use_sa=False, reuse_provider=True
-            )
+            client.setup_wif_infrastructure(cfg, "123", {"keys": []}, reuse_pool=True, reuse_provider=True)
 
     def test_create_provider_non_409_error_reraises(self):
         client = GCPClient.__new__(GCPClient)
@@ -195,9 +164,7 @@ class TestGCPClientAdcErrorsAndProviderEdgeCases:
         cfg.pool_id = "pool"
         cfg.provider_id = "prov"
         with pytest.raises(requests.exceptions.HTTPError):
-            client.setup_wif_infrastructure(
-                cfg, "123", {"keys": []}, reuse_pool=True, use_sa=False, reuse_provider=False
-            )
+            client.setup_wif_infrastructure(cfg, "123", {"keys": []}, reuse_pool=True, reuse_provider=False)
 
     def test_create_pool_409_soft_deleted_raises(self):
         client = GCPClient.__new__(GCPClient)
@@ -210,4 +177,4 @@ class TestGCPClientAdcErrorsAndProviderEdgeCases:
         cfg.pool_id = "pool"
         cfg.provider_id = "prov"
         with pytest.raises(RuntimeError, match="soft-deleted"):
-            client.setup_wif_infrastructure(cfg, "123", {"keys": []}, reuse_pool=False, use_sa=False)
+            client.setup_wif_infrastructure(cfg, "123", {"keys": []}, reuse_pool=False)

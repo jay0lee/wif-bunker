@@ -377,19 +377,18 @@ def test_retry_retries_400_when_sa_not_found_and_propagation_enabled():
 
 
 # ---------------------------------------------------------------------------
-# ensure_project
+# get_project_number, list_projects, list_service_accounts, verify_service_account_exists
 # ---------------------------------------------------------------------------
 
 
-def test_ensure_project_exists():
-    """If the project already exists, return its number immediately — no retry."""
+def test_get_project_number_exists():
+    """Returns project number immediately for an existing accessible project."""
     client = _make_client_with_token()
 
     with patch.object(client, "_api_call", return_value={"projectNumber": "123456"}) as mock_call:
-        result = client.ensure_project("my-project")
+        result = client.get_project_number("my-project")
 
     assert result == "123456"
-    # Only one GET call — no retry, no POST.
     mock_call.assert_called_once_with(
         "GET",
         "https://cloudresourcemanager.googleapis.com/v1/projects/my-project",
@@ -397,67 +396,82 @@ def test_ensure_project_exists():
     client.session.close()
 
 
-def test_ensure_project_creates_new():
-    """If project doesn't exist (403), create it via LRO."""
+def test_get_project_number_403_and_404_raise_helpful_runtime_error():
+    """403/404 raises RuntimeError explaining --project-number; 500 re-raises HTTPError."""
     client = _make_client_with_token()
 
-    get_403 = _mock_response(403)
+    for code in (403, 404):
+        resp = _mock_response(code)
+        with (
+            patch.object(client, "_api_call", side_effect=requests.HTTPError(response=resp)),
+            pytest.raises(RuntimeError, match="--project-number"),
+        ):
+            client.get_project_number("restricted-project")
 
-    call_count = 0
-
-    def mock_api_call(method, url, json_payload=None):
-        nonlocal call_count
-        call_count += 1
-        if method == "GET" and call_count == 1:
-            # First GET: project doesn't exist
-            get_403.raise_for_status()
-        elif method == "POST":
-            return {"name": "operations/create-op"}
-        elif method == "GET":
-            return {"projectNumber": "789"}
-        return None
+    resp_500 = _mock_response(500)
+    with (
+        patch.object(client, "_api_call", side_effect=requests.HTTPError(response=resp_500)),
+        pytest.raises(requests.HTTPError),
+    ):
+        client.get_project_number("broken-project")
 
     with (
-        patch.object(client, "_api_call", side_effect=mock_api_call),
-        patch.object(client, "_wait_for_lro"),
-        patch.object(client, "_api_call_with_retry", return_value={"projectNumber": "789"}),
-        patch("wif_bunker.gcp_client.time.sleep"),
+        patch.object(client, "_api_call", return_value={}),
+        pytest.raises(RuntimeError, match="did not return a projectNumber"),
     ):
-        result = client.ensure_project("new-project")
+        client.get_project_number("weird-project")
 
-    assert result == "789"
     client.session.close()
 
 
-def test_ensure_project_409_already_exists():
-    """If POST returns 409 (project already exists), reuse it."""
+def test_list_projects_and_service_accounts_and_verify_sa():
+    """Covers project listing, SA listing (skipping disabled), and SA existence verification."""
     client = _make_client_with_token()
 
-    call_count = 0
+    with patch.object(
+        client,
+        "_api_call",
+        return_value={"projects": [{"projectId": "p1", "name": "Proj One"}, {"projectId": "p2"}]},
+    ):
+        assert client.list_projects() == [("p1", "Proj One"), ("p2", "p2")]
 
-    def mock_api_call(method, url, json_payload=None):
-        nonlocal call_count
-        call_count += 1
-        if method == "GET" and call_count == 1:
-            # First GET: 403
-            resp = _mock_response(403)
-            resp.raise_for_status()
-        elif method == "POST":
-            # POST: 409 — already exists
-            resp = _mock_response(409)
-            resp.raise_for_status()
-        elif method == "GET":
-            return {"projectNumber": "42"}
-        return None
+    with patch.object(client, "_api_call", side_effect=requests.HTTPError(response=_mock_response(403))):
+        assert client.list_projects() == []
+
+    with patch.object(
+        client,
+        "_api_call",
+        return_value={
+            "accounts": [
+                {"email": "a@p1.iam.gserviceaccount.com", "displayName": "App SA"},
+                {"email": "disabled@p1.iam.gserviceaccount.com", "disabled": True},
+            ]
+        },
+    ):
+        assert client.list_service_accounts("p1") == [("a@p1.iam.gserviceaccount.com", "App SA")]
+
+    with patch.object(client, "_api_call", side_effect=requests.HTTPError(response=_mock_response(403))):
+        assert client.list_service_accounts("p1") == []
+
+    # verify_service_account_exists: 200 ok, 403 tolerated, 404 RuntimeError, 500 re-raised
+    with patch.object(client, "_api_call", return_value={"email": "a@p1.iam.gserviceaccount.com"}):
+        client.verify_service_account_exists("a@p1.iam.gserviceaccount.com")
+
+    with patch.object(client, "_api_call", side_effect=requests.HTTPError(response=_mock_response(403))):
+        client.verify_service_account_exists("a@p1.iam.gserviceaccount.com")
 
     with (
-        patch.object(client, "_api_call", side_effect=mock_api_call),
-        patch.object(client, "_api_call_with_retry", return_value={"projectNumber": "42"}),
-        patch("wif_bunker.gcp_client.time.sleep"),
+        patch.object(client, "_api_call", side_effect=requests.HTTPError(response=_mock_response(404))),
+        pytest.raises(RuntimeError, match="was not found"),
     ):
-        result = client.ensure_project("existing-project")
+        client.verify_service_account_exists("missing@p1.iam.gserviceaccount.com")
 
-    assert result == "42"
+    with (
+        patch.object(client, "_api_call", side_effect=requests.HTTPError(response=_mock_response(500))),
+        pytest.raises(requests.HTTPError),
+    ):
+        client.verify_service_account_exists("err@p1.iam.gserviceaccount.com")
+
     client.session.close()
 
 
@@ -474,37 +488,4 @@ def test_api_call_does_not_retry_403():
 
     # Only one request — no retries.
     assert mock_req.call_count == 1
-    client.session.close()
-
-
-def test_ensure_project_propagation_retry():
-    """Final GET uses _api_call_with_retry with retry_on_propagation=True."""
-    client = _make_client_with_token()
-
-    call_count = 0
-
-    def mock_api_call(method, url, json_payload=None):
-        nonlocal call_count
-        call_count += 1
-        if method == "GET" and call_count == 1:
-            # First GET: project doesn't exist
-            resp = _mock_response(403)
-            resp.raise_for_status()
-        elif method == "POST":
-            return {"name": "operations/create-op"}
-        return None
-
-    with (
-        patch.object(client, "_api_call", side_effect=mock_api_call),
-        patch.object(client, "_wait_for_lro"),
-        patch.object(client, "_api_call_with_retry", return_value={"projectNumber": "999"}) as mock_retry,
-        patch("wif_bunker.gcp_client.time.sleep"),
-    ):
-        result = client.ensure_project("slow-project")
-
-    assert result == "999"
-    # Verify propagation retry was used for the final GET
-    mock_retry.assert_called_once()
-    call_kwargs = mock_retry.call_args
-    assert call_kwargs[1].get("retry_on_propagation") is True
     client.session.close()

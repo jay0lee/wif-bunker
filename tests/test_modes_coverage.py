@@ -322,6 +322,31 @@ class TestRunStatusSuccess:
         assert "hardware_signs=1" in caplog.text
         assert "Active (WIF Bunker executable ADC" in caplog.text
 
+    def test_status_tolerates_403_project_access_and_reraises_500(self, tmp_path, sample_bunker_config, caplog):
+        bunker_file = tmp_path / "bunker.json"
+        sample_bunker_config.save(bunker_file)
+
+        resp_403 = MagicMock(status_code=403)
+        err_403 = requests.exceptions.HTTPError("forbidden", response=resp_403)
+        with (
+            patch("wif_bunker.modes.mint_google_access_token", return_value=("ya29.tok", 9999999999)),
+            patch("wif_bunker.modes.verify_project_access", side_effect=err_403),
+            caplog.at_level(logging.INFO),
+        ):
+            _run_status(config_path=str(bunker_file))
+        assert "lacks resourcemanager.projects.get" in caplog.text
+
+        resp_500 = MagicMock(status_code=500, text="Server Boom")
+        err_500 = requests.exceptions.HTTPError("server error", response=resp_500)
+        caplog.clear()
+        with (
+            patch("wif_bunker.modes.mint_google_access_token", return_value=("ya29.tok", 9999999999)),
+            patch("wif_bunker.modes.verify_project_access", side_effect=err_500),
+            caplog.at_level(logging.ERROR),
+        ):
+            _run_status(config_path=str(bunker_file))
+        assert "HTTP 500: Server Boom" in caplog.text
+
 
 class TestRunVersion:
     def test_prints_core_sections(self, monkeypatch, tmp_path, capsys):

@@ -123,6 +123,80 @@ def format_unset_env_cmd(name: str, *, shell: str = "auto") -> str:
     return f"unset {name}"
 
 
+_PERSIST_START_MARKER = "# >>> wif-bunker >>>"
+_PERSIST_END_MARKER = "# <<< wif-bunker <<<"
+
+
+def persist_env_vars(env_vars: dict[str, str], *, unset: bool = False, rc_file: Path | None = None) -> str:
+    """Persist (or remove) WIF Bunker ADC environment variables for future sessions.
+
+    - **Windows:** Updates ``HKCU\\Environment`` via ``winreg`` and broadcasts
+      ``WM_SETTINGCHANGE`` so Task Scheduler, CMD, and new PowerShell sessions
+      pick up the variables immediately.
+    - **macOS / Linux:** Manages a fenced ``eval "$(wif-bunker env)"`` block in
+      ``~/.zshrc`` or ``~/.bashrc`` (or *rc_file* if explicitly given).
+
+    Returns:
+        Human-readable description of where persistence was applied.
+    """
+    if sys.platform == "win32" and rc_file is None:
+        import winreg  # pylint: disable=import-outside-toplevel,import-error
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
+            for name, val in env_vars.items():
+                if unset:
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, val)
+        try:
+            hwnd_broadcast = 0xFFFF
+            wm_settingchange = 0x001A
+            smto_abortifhung = 0x0002
+            ctypes.windll.user32.SendMessageTimeoutW(
+                hwnd_broadcast,
+                wm_settingchange,
+                0,
+                "Environment",
+                smto_abortifhung,
+                5000,
+                None,
+            )
+        except (AttributeError, OSError):
+            pass
+        return "Windows User environment variables (HKCU\\Environment)"
+
+    target_rc = rc_file
+    if target_rc is None:
+        shell_bin = os.environ.get("SHELL", "")
+        rc_name = ".zshrc" if shell_bin.endswith("zsh") else ".bashrc"
+        target_rc = Path.home() / rc_name
+
+    existing = target_rc.read_text(encoding="utf-8") if target_rc.exists() else ""
+    block_re = re.compile(
+        rf"\n?{re.escape(_PERSIST_START_MARKER)}.*?{re.escape(_PERSIST_END_MARKER)}\n?",
+        re.DOTALL,
+    )
+    cleaned = block_re.sub("\n", existing).rstrip("\n")
+
+    if unset:
+        new_text = (cleaned + "\n") if cleaned else ""
+        target_rc.write_text(new_text, encoding="utf-8")
+        return str(target_rc)
+
+    lines = [_PERSIST_START_MARKER]
+    for name, val in env_vars.items():
+        lines.append(format_env_cmd(name, val, shell="sh"))
+    lines.append(_PERSIST_END_MARKER)
+    block = "\n".join(lines)
+    new_text = f"{cleaned}\n\n{block}\n" if cleaned else f"{block}\n"
+    target_rc.parent.mkdir(parents=True, exist_ok=True)
+    target_rc.write_text(new_text, encoding="utf-8")
+    return str(target_rc)
+
+
 def yubikey_not_found_hint() -> str:
     """Return platform-specific troubleshooting advice for YubiKey detection."""
     if sys.platform == "linux":

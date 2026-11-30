@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import concurrent.futures
 import hashlib
 import http.server
 import json
@@ -39,12 +38,10 @@ class GCPClient:
     _DEFAULT_CLIENT_ID = "284409941921-t4ukaudpiagsbl51t3adqtkgb30gu93o.apps.googleusercontent.com"
     _DEFAULT_CLIENT_SECRET = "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"
     _OAUTH_SCOPES: ClassVar[list[str]] = [
-        # Project CRUD + project-level IAM policy
-        "https://www.googleapis.com/auth/cloudplatformprojects",
-        # Service accounts, WIF pools & providers
+        # Read-only project lookup & listing (never creates projects or modifies project IAM)
+        "https://www.googleapis.com/auth/cloudplatformprojects.readonly",
+        # WIF pools/providers, service account lookup & SA-level workloadIdentityUser binding
         "https://www.googleapis.com/auth/iam",
-        # API enablement (batchEnable)
-        "https://www.googleapis.com/auth/service.management",
         "openid",
         "https://www.googleapis.com/auth/userinfo.email",
     ]
@@ -458,106 +455,92 @@ class GCPClient:
             attempt += 1
         raise TimeoutError(f"WIF resource at {url} did not become ACTIVE within {timeout}s")
 
-    def ensure_project(self, project_id: str, folder: str | None = None) -> str:
-        """Create or reuse GCP project.
-
-        1. GET the project — if it exists, return its number immediately.
-        2. If 403/404, the project doesn't exist — create it.
-        3. POST returns an LRO; poll until done.
-        4. GET the project number (with brief propagation retry).
-        """
-        crm_base = "cloudresourcemanager.googleapis.com"
-        project_url = f"https://{crm_base}/v1/projects/{project_id}"
-
-        # Step 1: check if the project already exists (no retry — 403/404 is the answer).
+    def get_project_number(self, project_id: str) -> str:
+        """Look up the numeric project number for an existing GCP project."""
+        project_url = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
         try:
-            return self._api_call("GET", project_url)["projectNumber"]
+            data = self._api_call("GET", project_url)
         except requests.exceptions.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code in (403, 404):
-                pass  # Project doesn't exist — create it below.
-            else:
-                raise
+            status = exc.response.status_code if exc.response is not None else "?"
+            if status in (403, 404):
+                raise RuntimeError(
+                    f"Cannot access GCP project '{project_id}' (HTTP {status}). "
+                    "Ensure the project already exists and your account has 'resourcemanager.projects.get', "
+                    "or pass '--project-number <NUMBER>' if project metadata access is restricted."
+                ) from exc
+            raise
+        if not data or not data.get("projectNumber"):
+            raise RuntimeError(f"GCP project '{project_id}' did not return a projectNumber.")
+        return str(data["projectNumber"])
 
-        # Step 2: create the project.
-        create_payload = {
-            "projectId": project_id,
-            "name": "WIF Bunker",
-        }
-        if folder:
-            create_payload["parent"] = {
-                "type": "folder",
-                "id": folder,
-            }
-            logger.info("    Parent folder: %s", folder)
-
-        try:
-            operation = self._api_call(
-                "POST",
-                f"https://{crm_base}/v1/projects",
-                create_payload,
-            )
-            self._wait_for_lro(crm_base, operation["name"])
-        except requests.exceptions.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code == 409:
-                logger.info("    Project already exists (409), reusing.")
-            else:
-                raise
-
-        # Step 3: fetch project number (retry for IAM propagation after creation).
-        result = self._api_call_with_retry("GET", project_url, retry_on_propagation=True)
-        return result["projectNumber"]
-
-    def enable_apis(self, project_number: str, api_list: list[str]) -> None:
-        """Batch-enables the given APIs for the project."""
-        su_base = "serviceusage.googleapis.com"
-        operation = self._api_call_with_retry(
-            "POST",
-            f"https://{su_base}/v1/projects/{project_number}/services:batchEnable",
-            {"serviceIds": api_list},
-            retry_on_propagation=True,
+    def list_projects(self, page_size: int = 50) -> list[tuple[str, str]]:
+        """List active GCP projects visible to the caller as ``[(project_id, name), ...]``."""
+        url = (
+            "https://cloudresourcemanager.googleapis.com/v1/projects"
+            f"?filter=lifecycleState%3AACTIVE&pageSize={int(page_size)}"
         )
-        self._wait_for_lro(su_base, operation["name"])
+        try:
+            data = self._api_call("GET", url) or {}
+        except requests.exceptions.HTTPError:
+            return []
+        projects = data.get("projects", [])
+        return [
+            (str(p["projectId"]), str(p.get("name") or p["projectId"]))
+            for p in projects
+            if isinstance(p, dict) and p.get("projectId")
+        ]
+
+    def list_service_accounts(self, project_id: str) -> list[tuple[str, str]]:
+        """List enabled service accounts in *project_id* as ``[(email, display_name), ...]``."""
+        url = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts?pageSize=100"
+        try:
+            data = self._api_call("GET", url) or {}
+        except requests.exceptions.HTTPError:
+            return []
+        accounts = data.get("accounts", [])
+        return [
+            (str(sa["email"]), str(sa.get("displayName") or ""))
+            for sa in accounts
+            if isinstance(sa, dict) and sa.get("email") and not sa.get("disabled")
+        ]
+
+    def verify_service_account_exists(self, sa_email: str) -> None:
+        """Verify *sa_email* exists (tolerating 403 when caller lacks ``serviceAccounts.get``)."""
+        url = f"https://iam.googleapis.com/v1/projects/-/serviceAccounts/{sa_email}"
+        try:
+            self._api_call("GET", url)
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 404:
+                raise RuntimeError(
+                    f"Service account '{sa_email}' was not found. "
+                    "Create the service account in Google Cloud first, then run 'wif-bunker setup'."
+                ) from exc
+            if status == 403:
+                logger.debug("Caller lacks iam.serviceAccounts.get on %s; continuing.", sa_email)
+                return
+            raise
 
     def setup_wif_infrastructure(
         self,
         config: Any,
         project_number: str,
         jwks: dict[str, Any],
-        reuse_pool: bool,
-        use_sa: bool,
-        sa_email: str | None = None,
-        sa_name: str | None = None,
+        *,
+        reuse_pool: bool = False,
         reuse_provider: bool = False,
-    ) -> tuple[str | None, str]:
-        """Creates SA, WIF Pool, and Static-JWKS OIDC WIF Provider in parallel."""
+    ) -> str:
+        """Create or reuse WIF Pool and Static-JWKS OIDC WIF Provider."""
         iam_base = "iam.googleapis.com"
         pool_res_url = (
             f"https://{iam_base}/v1/projects/{project_number}/locations/global/workloadIdentityPools/{config.pool_id}"
         )
         provider_res_url = f"{pool_res_url}/providers/{config.provider_id}"
 
-        def create_sa_task() -> str:
-            logger.info("[Thread] Creating Service Account...")
-            try:
-                result = self._api_call_with_retry(
-                    "POST",
-                    f"https://{iam_base}/v1/projects/{config.project_id}/serviceAccounts",
-                    {
-                        "accountId": sa_name or config.sa_name,
-                        "serviceAccount": {"displayName": "WIF Bunker SA"},
-                    },
-                    retry_on_propagation=True,
-                )
-                return result["email"]
-            except requests.exceptions.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code == 409:
-                    email = f"{sa_name or config.sa_name}@{config.project_id}.iam.gserviceaccount.com"
-                    logger.info("    SA already exists: %s", email)
-                    return email
-                raise
-
-        def create_pool_task() -> None:
-            logger.info("[Thread] Creating WIF Pool...")
+        if reuse_pool:
+            logger.info("    Reusing WIF pool: %s", config.pool_id)
+        else:
+            logger.info("    Ensuring WIF Pool: %s", config.pool_id)
             try:
                 pool_op = self._api_call_with_retry(
                     "POST",
@@ -573,7 +556,7 @@ class GCPClient:
                     logger.info("    Pool already exists: %s", config.pool_id)
                     try:
                         pool_data = self._api_call("GET", pool_res_url)
-                        pool_state = pool_data.get("state", "UNKNOWN")
+                        pool_state = pool_data.get("state", "UNKNOWN") if pool_data else "UNKNOWN"
                         if pool_state != "ACTIVE":
                             raise RuntimeError(
                                 f"WIF pool '{config.pool_id}' exists but is in "
@@ -588,196 +571,127 @@ class GCPClient:
                     raise
             self._wait_for_wif_resource(pool_res_url)
 
-        def create_provider_task() -> None:
-            if reuse_pool and not reuse_provider:
-                try:
-                    provs = self._api_call(
-                        "GET",
-                        f"{pool_res_url}/providers",
-                    ).get("workloadIdentityPoolProviders", [])
-                    for prov in provs:
-                        pname = prov["name"].split("/")[-1]
-                        if pname.startswith(("bunker-oidc-prov-", "bunker-x509-prov-")) and pname != config.provider_id:
-                            logger.info("    Deleting stale provider: %s", pname)
-                            try:
-                                del_op = self._api_call("DELETE", f"{pool_res_url}/providers/{pname}")
-                                self._wait_for_lro(iam_base, del_op["name"])
-                            except requests.exceptions.HTTPError as exc:
-                                logger.warning(
-                                    "Failed to delete stale provider %s: HTTP %s",
-                                    pname,
-                                    exc.response.status_code if exc.response else "?",
-                                )
-                except requests.exceptions.HTTPError as exc:
-                    logger.warning(
-                        "Failed to list providers: HTTP %s",
-                        exc.response.status_code if exc.response else "?",
-                    )
-                except Exception:
-                    logger.debug("Failed to list/delete providers", exc_info=True)
+        audience_url = (
+            f"https://iam.googleapis.com/projects/{project_number}"
+            f"/locations/global/workloadIdentityPools/{config.pool_id}"
+            f"/providers/{config.provider_id}"
+        )
+        provider_payload = {
+            "displayName": "WIF Bunker OIDC Provider",
+            "oidc": {
+                "issuerUri": config.issuer_uri,
+                "allowedAudiences": [audience_url],
+                "jwksJson": json.dumps(jwks),
+            },
+            "attributeMapping": {
+                "google.subject": "assertion.sub",
+            },
+        }
+        patch_url = (
+            f"{provider_res_url}"
+            "?updateMask=displayName,oidc.issuerUri,oidc.allowedAudiences,oidc.jwksJson,attributeMapping"
+        )
 
-            audience_url = (
-                f"https://iam.googleapis.com/projects/{project_number}"
-                f"/locations/global/workloadIdentityPools/{config.pool_id}"
-                f"/providers/{config.provider_id}"
-            )
-            provider_payload = {
-                "displayName": "WIF Bunker OIDC Provider",
-                "oidc": {
-                    "issuerUri": config.issuer_uri,
-                    "allowedAudiences": [audience_url],
-                    "jwksJson": json.dumps(jwks),
-                },
-                "attributeMapping": {
-                    "google.subject": "assertion.sub",
-                },
-            }
-            patch_url = (
-                f"{provider_res_url}"
-                "?updateMask=displayName,oidc.issuerUri,oidc.allowedAudiences,oidc.jwksJson,attributeMapping"
-            )
-
-            if reuse_pool:
-                logger.info("[Thread] Reusing WIF pool: %s", config.pool_id)
-
-            if reuse_provider:
-                logger.info("[Thread] Updating existing WIF OIDC Provider in place: %s", config.provider_id)
-                try:
-                    prov_op = self._api_call_with_retry(
-                        "PATCH",
-                        patch_url,
-                        provider_payload,
-                        retry_on_propagation=False,
-                    )
-                    self._wait_for_lro(iam_base, prov_op["name"])
-                    self._wait_for_wif_resource(provider_res_url)
-                    return
-                except requests.exceptions.HTTPError as exc:
-                    if exc.response is not None and exc.response.status_code == 404:
-                        logger.info("    Provider %s not found; creating it...", config.provider_id)
-                    else:
-                        raise
-
-            logger.info("[Thread] Creating WIF OIDC Provider: %s", config.provider_id)
+        if reuse_provider:
+            logger.info("    Updating existing WIF OIDC Provider in place: %s", config.provider_id)
             try:
                 prov_op = self._api_call_with_retry(
-                    "POST",
-                    f"{pool_res_url}/providers?workloadIdentityPoolProviderId={config.provider_id}",
+                    "PATCH",
+                    patch_url,
+                    provider_payload,
+                    retry_on_propagation=False,
+                )
+                self._wait_for_lro(iam_base, prov_op["name"])
+                self._wait_for_wif_resource(provider_res_url)
+                return config.provider_id
+            except requests.exceptions.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code == 404:
+                    logger.info("    Provider %s not found; creating it...", config.provider_id)
+                else:
+                    raise
+
+        logger.info("    Creating WIF OIDC Provider: %s", config.provider_id)
+        try:
+            prov_op = self._api_call_with_retry(
+                "POST",
+                f"{pool_res_url}/providers?workloadIdentityPoolProviderId={config.provider_id}",
+                provider_payload,
+                retry_on_propagation=True,
+            )
+        except requests.exceptions.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 409:
+                prov_data = self._api_call("GET", provider_res_url)
+                prov_state = prov_data.get("state", "UNKNOWN") if prov_data else "UNKNOWN"
+                if prov_state != "ACTIVE":
+                    raise RuntimeError(
+                        f"WIF provider '{config.provider_id}' exists in state '{prov_state}' "
+                        "(likely soft-deleted). GCP retains deleted providers for 30 days. "
+                        "Use a different ID with --create-provider=<name> or wait for deletion."
+                    ) from exc
+                logger.info("    Provider already exists (ACTIVE); updating JWKS in place...")
+                prov_op = self._api_call_with_retry(
+                    "PATCH",
+                    patch_url,
                     provider_payload,
                     retry_on_propagation=True,
                 )
-            except requests.exceptions.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code == 409:
-                    prov_data = self._api_call("GET", provider_res_url)
-                    prov_state = prov_data.get("state", "UNKNOWN") if prov_data else "UNKNOWN"
-                    if prov_state != "ACTIVE":
-                        raise RuntimeError(
-                            f"WIF provider '{config.provider_id}' exists in state '{prov_state}' "
-                            "(likely soft-deleted). GCP retains deleted providers for 30 days. "
-                            "Use a different ID with --create-provider=<name> or wait for deletion."
-                        ) from exc
-                    logger.info("    Provider already exists (ACTIVE); updating JWKS in place...")
-                    prov_op = self._api_call_with_retry(
-                        "PATCH",
-                        patch_url,
-                        provider_payload,
-                        retry_on_propagation=True,
-                    )
-                else:
-                    raise
-            self._wait_for_lro(iam_base, prov_op["name"])
-            self._wait_for_wif_resource(provider_res_url)
-
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            futures = []
-            if use_sa and not sa_email:
-                futures.append(("sa", executor.submit(create_sa_task)))
-            if not reuse_pool:
-                futures.append(("pool", executor.submit(create_pool_task)))
-            for tag, fut in futures:
-                result = fut.result()
-                if tag == "sa":
-                    sa_email = result
-
-        # Provider must be created after pool exists.
-        create_provider_task()
-
-        return sa_email, config.provider_id
+            else:
+                raise
+        self._wait_for_lro(iam_base, prov_op["name"])
+        self._wait_for_wif_resource(provider_res_url)
+        return config.provider_id
 
     def apply_iam_bindings(
         self,
-        config: Any,
         project_number: str,
         workload_cn: str,
         pool_id: str,
+        *,
         sa_email: str | None = None,
-        use_sa: bool = True,
     ) -> None:
-        """Applies SA and project-level IAM bindings."""
-        crm_base = "cloudresourcemanager.googleapis.com"
-        iam_base = "iam.googleapis.com"
+        """Grant ``roles/iam.workloadIdentityUser`` on *sa_email* to the WIF principal.
 
+        Never modifies project-level IAM policy, keeping WIF Bunker compatible with
+        least-privilege enterprise environments where users only hold permissions on
+        their WIF pool and target service account.
+        """
         wif_principal = (
             f"principal://iam.googleapis.com/projects/{project_number}"
             f"/locations/global/workloadIdentityPools/{pool_id}"
             f"/subject/{workload_cn}"
         )
+        if not sa_email:
+            logger.info("    Direct WIF mode (--no-service-account); skipping service account IAM binding.")
+            logger.info("    Grant resource access to federated principal: %s", wif_principal)
+            return
 
-        def _has_binding(policy: dict[str, Any], role: str, member: str) -> bool:
-            return any(
-                b.get("role") == role and not b.get("condition") and member in b.get("members", [])
-                for b in policy.get("bindings", [])
-            )
-
-        if use_sa and sa_email:
-            sa_iam_url = f"https://{iam_base}/v1/projects/{config.project_id}/serviceAccounts/{sa_email}:setIamPolicy"
-            sa_policy = self._api_call_with_retry(
-                "POST",
-                sa_iam_url.replace(":setIamPolicy", ":getIamPolicy"),
-                retry_on_propagation=True,
-            )
-            if sa_policy is None:
-                sa_policy = {}
-            sa_pruned = False
-            for b in sa_policy.get("bindings", []):
-                old_members = b.get("members", [])
-                new_members = [m for m in old_members if not (m.startswith("deleted:") and sa_email in m)]
-                if len(new_members) != len(old_members):
-                    sa_pruned = True
-                    b["members"] = new_members
-            sa_policy["bindings"] = [b for b in sa_policy.get("bindings", []) if b.get("members")]
-            sa_role = "roles/iam.workloadIdentityUser"
-            if sa_pruned or not _has_binding(sa_policy, sa_role, wif_principal):
-                if not _has_binding(sa_policy, sa_role, wif_principal):
-                    sa_policy.setdefault("bindings", []).append({"role": sa_role, "members": [wif_principal]})
-                self._api_call_with_retry("POST", sa_iam_url, {"policy": sa_policy}, retry_on_propagation=True)
-            else:
-                logger.info("    SA IAM binding already present for %s", wif_principal)
-
-        proj_iam_url = f"https://{crm_base}/v1/projects/{config.project_id}:setIamPolicy"
-        proj_policy = self._api_call_with_retry(
+        iam_base = "iam.googleapis.com"
+        sa_iam_url = f"https://{iam_base}/v1/projects/-/serviceAccounts/{sa_email}:setIamPolicy"
+        sa_policy = self._api_call_with_retry(
             "POST",
-            proj_iam_url.replace(":setIamPolicy", ":getIamPolicy"),
+            sa_iam_url.replace(":setIamPolicy", ":getIamPolicy"),
             retry_on_propagation=True,
         )
-        if proj_policy is None:
-            proj_policy = {}
-        proj_pruned = False
-        if use_sa and sa_email:
-            proj_member = f"serviceAccount:{sa_email}"
-            for b in proj_policy.get("bindings", []):
-                old_members = b.get("members", [])
-                new_members = [m for m in old_members if not (m.startswith("deleted:") and sa_email in m)]
-                if len(new_members) != len(old_members):
-                    proj_pruned = True
-                    b["members"] = new_members
-            proj_policy["bindings"] = [b for b in proj_policy.get("bindings", []) if b.get("members")]
+        if sa_policy is None:
+            sa_policy = {}
+
+        sa_pruned = False
+        for binding in sa_policy.get("bindings", []):
+            old_members = binding.get("members", [])
+            new_members = [m for m in old_members if not (m.startswith("deleted:") and sa_email in m)]
+            if len(new_members) != len(old_members):
+                sa_pruned = True
+                binding["members"] = new_members
+        sa_policy["bindings"] = [b for b in sa_policy.get("bindings", []) if b.get("members")]
+
+        sa_role = "roles/iam.workloadIdentityUser"
+        has_binding = any(
+            b.get("role") == sa_role and not b.get("condition") and wif_principal in b.get("members", [])
+            for b in sa_policy.get("bindings", [])
+        )
+        if sa_pruned or not has_binding:
+            if not has_binding:
+                sa_policy.setdefault("bindings", []).append({"role": sa_role, "members": [wif_principal]})
+            self._api_call_with_retry("POST", sa_iam_url, {"policy": sa_policy}, retry_on_propagation=True)
         else:
-            proj_member = wif_principal
-        proj_role = "roles/browser"
-        if proj_pruned or not _has_binding(proj_policy, proj_role, proj_member):
-            if not _has_binding(proj_policy, proj_role, proj_member):
-                proj_policy.setdefault("bindings", []).append({"role": proj_role, "members": [proj_member]})
-            self._api_call_with_retry("POST", proj_iam_url, {"policy": proj_policy}, retry_on_propagation=True)
-        else:
-            logger.info("    Project IAM binding already present for %s", proj_member)
+            logger.info("    SA IAM binding already present for %s", wif_principal)

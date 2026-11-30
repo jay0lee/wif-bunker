@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from wif_bunker.config import infer_project_from_sa_email
+
 logger = logging.getLogger(__name__)
 
 
@@ -296,13 +298,22 @@ def _prompt_choice(
         logger.info("Please enter one of: %s", ", ".join(valid_choices))
 
 
+def _stderr_input(prompt: str = "") -> str:
+    """Write interactive prompts to stderr when stdout is redirected (e.g. ``wif-bunker jwk > jwks.json``)."""
+    if prompt and not (sys.stdout and sys.stdout.isatty()):
+        sys.stderr.write(prompt)
+        sys.stderr.flush()
+        return input()
+    return input(prompt)
+
+
 def prompt_hardware_key(
     *,
     key_id: str | None = None,
     input_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Auto-discover hardware keys and interactively confirm or select one."""
-    ask = input_fn or input
+    ask = input_fn or _stderr_input
     keys = discover_hardware_keys()
     if not keys:
         logger.info("")
@@ -332,57 +343,89 @@ def prompt_hardware_key(
     return chosen
 
 
+def _prompt_sa_email(ask: Callable[[str], str]) -> str:
+    """Prompt until a valid-looking service account email is entered."""
+    while True:
+        sa_email = ask("Service account email: ").strip()
+        if "@" in sa_email and "." in sa_email.split("@", 1)[1]:
+            return sa_email
+        logger.info("Please enter a valid service account email (e.g. name@project.iam.gserviceaccount.com).")
+
+
+def _prompt_project_id(default_proj: str | None, ask: Callable[[str], str]) -> str:
+    """Prompt until a non-empty GCP project ID is entered."""
+    hint = f" [{default_proj}]" if default_proj else ""
+    while True:
+        entered = ask(f"GCP project ID{hint}: ").strip() or (default_proj or "")
+        if entered:
+            return entered
+        logger.info("Please enter an existing GCP project ID.")
+
+
 def prompt_gcp_targets(
     args: argparse.Namespace,
+    client: Any,
     *,
-    default_generated_project_id: str,
     input_fn: Callable[[str], str] | None = None,
-) -> bool:
-    """Interactively prompt for GCP project & service account when flags were omitted.
+) -> None:
+    """Interactively select an existing GCP project and service account via *client*."""
+    ask = input_fn or _stderr_input
 
-    Returns:
-        ``True`` if an existing project was selected interactively (so setup can
-        best-effort ensure required APIs are enabled), ``False`` otherwise.
-    """
-    ask = input_fn or input
-    prompted_existing_project = False
+    if not args.project and args.service_account:
+        args.project = infer_project_from_sa_email(args.service_account)
 
-    if not args.use_project and not args.create_project:
+    if not args.project:
         default_proj = detect_default_gcp_project()
+        projects: list[tuple[str, str]] = client.list_projects() if client is not None else []
         logger.info("")
-        logger.info("Google Cloud project:")
-        logger.info("  [1] Use an existing project (recommended)")
-        logger.info("  [2] Create a new project")
-        choice = _prompt_choice("Choice [1]: ", ("1", "2"), "1", ask)
-        if choice == "1":
-            hint = f" [{default_proj}]" if default_proj else ""
-            while True:
-                entered = ask(f"Existing GCP project ID{hint}: ").strip() or (default_proj or "")
-                if entered:
-                    args.use_project = entered
-                    prompted_existing_project = True
-                    break
-                logger.info("Please enter a GCP project ID.")
+        if projects:
+            logger.info("Accessible Google Cloud projects:")
+            default_idx = "1"
+            for idx, (pid, pname) in enumerate(projects, 1):
+                marker = " (default)" if pid == default_proj else ""
+                label = f"{pid} ({pname})" if pname and pname != pid else pid
+                logger.info("  [%d] %s%s", idx, label, marker)
+                if pid == default_proj:
+                    default_idx = str(idx)
+            manual_idx = len(projects) + 1
+            logger.info("  [%d] Enter a project ID manually", manual_idx)
+            valid = tuple(str(i) for i in range(1, manual_idx + 1))
+            sel = int(
+                _prompt_choice(f"Select a project [1-{manual_idx}, default {default_idx}]: ", valid, default_idx, ask)
+            )
+            if sel == manual_idx:
+                args.project = _prompt_project_id(default_proj, ask)
+            else:
+                args.project = projects[sel - 1][0]
         else:
-            entered = ask(f"New GCP project ID [{default_generated_project_id}]: ").strip()
-            args.create_project = entered or default_generated_project_id
+            args.project = _prompt_project_id(default_proj, ask)
 
-    target_proj = args.use_project or args.create_project or default_generated_project_id
-    if not args.use_service_account and not args.create_service_account and not args.no_service_account:
+    if not args.service_account and not args.no_service_account:
+        accounts: list[tuple[str, str]] = client.list_service_accounts(args.project) if client is not None else []
         logger.info("")
-        logger.info("Service account in '%s':", target_proj)
-        logger.info("  [1] Create or reuse 'bunker-wif-sa@%s.iam.gserviceaccount.com' (default)", target_proj)
-        logger.info("  [2] Use an existing service account email (e.g. your GAM service account)")
-        logger.info("  [3] None — authenticate directly without a service account")
-        sa_choice = _prompt_choice("Choice [1]: ", ("1", "2", "3"), "1", ask)
-        if sa_choice == "2":
-            while True:
-                sa_email = ask("Existing service account email: ").strip()
-                if "@" in sa_email:
-                    args.use_service_account = sa_email
-                    break
-                logger.info("Please enter a full service account email (e.g. name@project.iam.gserviceaccount.com).")
-        elif sa_choice == "3":
-            args.no_service_account = True
-
-    return prompted_existing_project
+        if accounts:
+            logger.info("Service accounts in '%s':", args.project)
+            for idx, (email, display) in enumerate(accounts, 1):
+                suffix = f" ({display})" if display else ""
+                logger.info("  [%d] %s%s", idx, email, suffix)
+            manual_idx = len(accounts) + 1
+            nosa_idx = len(accounts) + 2
+            logger.info("  [%d] Enter a service account email manually", manual_idx)
+            logger.info("  [%d] None — authenticate directly as the WIF identity (--no-service-account)", nosa_idx)
+            valid = tuple(str(i) for i in range(1, nosa_idx + 1))
+            sel = int(_prompt_choice(f"Select a service account [1-{nosa_idx}, default 1]: ", valid, "1", ask))
+            if sel == manual_idx:
+                args.service_account = _prompt_sa_email(ask)
+            elif sel == nosa_idx:
+                args.no_service_account = True
+            else:
+                args.service_account = accounts[sel - 1][0]
+        else:
+            logger.info("No service accounts listed in '%s':", args.project)
+            logger.info("  [1] Enter an existing service account email")
+            logger.info("  [2] None — authenticate directly as the WIF identity (--no-service-account)")
+            sel_str = _prompt_choice("Choice [1]: ", ("1", "2"), "1", ask)
+            if sel_str == "1":
+                args.service_account = _prompt_sa_email(ask)
+            else:
+                args.no_service_account = True

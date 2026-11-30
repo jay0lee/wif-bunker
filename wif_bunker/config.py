@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -52,6 +53,17 @@ def resolve_config_path(config_arg: str | Path | None = None, *, for_setup: bool
     return default_config_dir() / DEFAULT_CONFIG_FILENAME
 
 
+_SA_EMAIL_PROJECT_RE = re.compile(r"^[^@\s]+@([a-z][a-z0-9-]{4,28}[a-z0-9])\.iam\.gserviceaccount\.com$")
+
+
+def infer_project_from_sa_email(sa_email: str | None) -> str | None:
+    """Extract the GCP project ID from ``<name>@<project-id>.iam.gserviceaccount.com``."""
+    if not sa_email:
+        return None
+    match = _SA_EMAIL_PROJECT_RE.match(sa_email.strip())
+    return match.group(1) if match else None
+
+
 # Algorithms supported by GCP Workload Identity Federation OIDC static JWKS
 SUPPORTED_OIDC_ALGORITHMS = ("ES256", "RS256")
 
@@ -81,6 +93,7 @@ __all__ = [
     "BunkerConfig",
     "WorkloadConfig",
     "default_config_dir",
+    "infer_project_from_sa_email",
     "resolve_config_path",
 ]
 
@@ -179,11 +192,10 @@ class BunkerConfig:
 class WorkloadConfig:
     """Runtime configuration for ``wif-bunker setup``."""
 
-    sa_name: str = "bunker-wif-sa"
     pool_id: str = "bunker-wif-pool"
     provider_id: str = field(init=False)
     suffix: str = field(default_factory=lambda: str(int(time.time())))
-    project_id: str = field(init=False)
+    project_id: str = ""
     workload_cn: str = field(init=False)  # OIDC JWT `sub` claim
     issuer_uri: str = field(init=False)
 
@@ -192,7 +204,6 @@ class WorkloadConfig:
     signer_params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.project_id = f"bunker-wif-{self.suffix}"
         self.provider_id = f"bunker-oidc-prov-{self.suffix}"
         self.workload_cn = f"bunker-workload-{self.suffix}"
         self.issuer_uri = f"https://wif-bunker.internal/{self.provider_id}"

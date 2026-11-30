@@ -288,132 +288,6 @@ class TestWaitForWifResource404:
 
 
 # ---------------------------------------------------------------------------
-# ensure_project — non-403/404 error raises
-# ---------------------------------------------------------------------------
-
-
-class TestEnsureProjectRaises:
-    def test_non_403_404_get_raises(self):
-        """Non-403/404 HTTPError on GET raises immediately."""
-        client = _make_client_with_token()
-
-        resp_500 = _mock_response(500)
-
-        def mock_api_call(method, url, json_payload=None):
-            resp_500.raise_for_status()
-
-        with (
-            patch.object(client, "_api_call", side_effect=mock_api_call),
-            pytest.raises(requests.HTTPError),
-        ):
-            client.ensure_project("my-project")
-
-        client.session.close()
-
-
-# ---------------------------------------------------------------------------
-# ensure_project — folder parent
-# ---------------------------------------------------------------------------
-
-
-class TestEnsureProjectWithFolder:
-    def test_create_with_folder_parent(self):
-        """Project creation with folder parent."""
-        client = _make_client_with_token()
-
-        resp_403 = _mock_response(403)
-
-        call_count = 0
-
-        def mock_api_call(method, url, json_payload=None):
-            nonlocal call_count
-            call_count += 1
-            if method == "GET" and call_count == 1:
-                resp_403.raise_for_status()
-            elif method == "POST":
-                # Verify folder is in payload
-                assert json_payload["parent"]["type"] == "folder"
-                assert json_payload["parent"]["id"] == "12345"
-                return {"name": "operations/create-op"}
-            elif method == "GET":
-                return {"projectNumber": "789"}
-            return None
-
-        with (
-            patch.object(client, "_api_call", side_effect=mock_api_call),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_api_call_with_retry", return_value={"projectNumber": "789"}),
-        ):
-            result = client.ensure_project("new-project", folder="12345")
-
-        assert result == "789"
-        client.session.close()
-
-
-# ---------------------------------------------------------------------------
-# ensure_project — POST non-409 error raises
-# ---------------------------------------------------------------------------
-
-
-class TestEnsureProjectPostError:
-    def test_post_non_409_raises(self):
-        """POST returns non-409 HTTPError."""
-        client = _make_client_with_token()
-
-        resp_403 = _mock_response(403)
-        resp_500 = _mock_response(500)
-
-        call_count = 0
-
-        def mock_api_call(method, url, json_payload=None):
-            nonlocal call_count
-            call_count += 1
-            if method == "GET" and call_count == 1:
-                resp_403.raise_for_status()
-            elif method == "POST":
-                resp_500.raise_for_status()
-            return None
-
-        with (
-            patch.object(client, "_api_call", side_effect=mock_api_call),
-            pytest.raises(requests.HTTPError),
-        ):
-            client.ensure_project("new-project")
-
-        client.session.close()
-
-
-# ---------------------------------------------------------------------------
-# enable_apis
-# ---------------------------------------------------------------------------
-
-
-class TestEnableApis:
-    def test_enable_apis_calls_batch_enable_and_waits(self):
-        """Batch enables APIs and waits for LRO."""
-        client = _make_client_with_token()
-
-        with (
-            patch.object(
-                client,
-                "_api_call_with_retry",
-                return_value={"name": "operations/enable-op"},
-            ) as mock_retry,
-            patch.object(client, "_wait_for_lro") as mock_lro,
-        ):
-            client.enable_apis("123456", ["iam.googleapis.com", "sts.googleapis.com"])
-
-        mock_retry.assert_called_once()
-        call_args = mock_retry.call_args
-        assert call_args[0][0] == "POST"
-        assert "batchEnable" in call_args[0][1]
-        assert call_args[0][2] == {"serviceIds": ["iam.googleapis.com", "sts.googleapis.com"]}
-
-        mock_lro.assert_called_once_with("serviceusage.googleapis.com", "operations/enable-op")
-        client.session.close()
-
-
-# ---------------------------------------------------------------------------
 # setup_wif_infrastructure
 # ---------------------------------------------------------------------------
 
@@ -426,15 +300,14 @@ class TestSetupWifInfrastructure:
         config.pool_id = "bunker-wif-pool"
         config.provider_id = "bunker-oidc-prov-123"
         config.issuer_uri = "https://wif-bunker.internal/bunker-oidc-prov-123"
-        config.sa_name = "bunker-wif-sa"
         return config
 
     def _make_mock_jwks(self):
         """Create a sample JWKS dict."""
         return {"keys": [{"kty": "EC", "crv": "P-256", "x": "a", "y": "b", "alg": "ES256", "kid": "k1", "use": "sig"}]}
 
-    def test_creates_sa_and_pool_and_provider(self):
-        """Full WIF infrastructure creation with new SA."""
+    def test_creates_pool_and_provider(self):
+        """Full WIF infrastructure creation (pool + OIDC provider)."""
         client = _make_client_with_token()
         config = self._make_mock_config()
         jwks = self._make_mock_jwks()
@@ -444,52 +317,31 @@ class TestSetupWifInfrastructure:
                 client,
                 "_api_call_with_retry",
                 side_effect=[
-                    # create_sa_task result
-                    {"email": "sa@test-proj.iam.gserviceaccount.com"},
-                    # create_pool_task: pool creation
                     {"name": "operations/pool-op"},
-                    # create_provider_task: provider creation
                     {"name": "operations/prov-op"},
                 ],
             ),
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
         ):
-            sa_email, provider_id = client.setup_wif_infrastructure(
+            provider_id = client.setup_wif_infrastructure(
                 config=config,
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=False,
-                use_sa=True,
             )
 
-        assert sa_email == "sa@test-proj.iam.gserviceaccount.com"
         assert provider_id == config.provider_id
         client.session.close()
 
-    def test_creates_provider_only_when_pool_reused(self):
-        """reuse_pool=True skips pool creation, cleans stale providers."""
+    def test_creates_provider_only_when_pool_reused_without_deleting_peers(self):
+        """reuse_pool=True skips pool creation and never deletes sibling providers in a shared pool."""
         client = _make_client_with_token()
         config = self._make_mock_config()
         jwks = self._make_mock_jwks()
 
-        stale_providers = {
-            "workloadIdentityPoolProviders": [
-                {"name": "projects/123/locations/global/workloadIdentityPools/pool/providers/bunker-oidc-prov-old"},
-                {"name": "projects/123/locations/global/workloadIdentityPools/pool/providers/bunker-oidc-prov-123"},
-            ]
-        }
-
         with (
-            patch.object(
-                client,
-                "_api_call",
-                side_effect=[
-                    stale_providers,  # GET providers list
-                    {"name": "operations/del-op"},  # DELETE stale provider
-                ],
-            ),
+            patch.object(client, "_api_call") as mock_raw_call,
             patch.object(
                 client,
                 "_api_call_with_retry",
@@ -497,366 +349,120 @@ class TestSetupWifInfrastructure:
             ),
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
         ):
-            sa_email, provider_id = client.setup_wif_infrastructure(
+            provider_id = client.setup_wif_infrastructure(
                 config=config,
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=True,
-                use_sa=False,
             )
 
-        assert sa_email is None
         assert provider_id == config.provider_id
+        mock_raw_call.assert_not_called()
         client.session.close()
 
-    def test_sa_already_exists_409(self):
-        """SA creation returns 409 (already exists)."""
+    def test_pool_already_exists_409_active_and_get_error_tolerated(self):
+        """Pool creation returns 409 (ACTIVE or GET 403 tolerated)."""
         client = _make_client_with_token()
         config = self._make_mock_config()
         jwks = self._make_mock_jwks()
 
         resp_409 = _mock_response(409)
-
-        sa_call_count = 0
+        resp_403 = _mock_response(403)
 
         def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
-            nonlocal sa_call_count
-            if "serviceAccounts" in url:
-                sa_call_count += 1
+            if "workloadIdentityPools?" in url:
                 resp_409.raise_for_status()
-            elif "workloadIdentityPools" in url and "providers" in url:
-                return {"name": "operations/prov-op"}
-            else:
-                return {"name": "operations/pool-op"}
-            return None
+            return {"name": "operations/prov-op"}
 
         with (
+            patch.object(client, "_api_call", side_effect=requests.HTTPError(response=resp_403)),
             patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry),
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
         ):
-            sa_email, _ = client.setup_wif_infrastructure(
+            prov_id = client.setup_wif_infrastructure(
                 config=config,
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=False,
-                use_sa=True,
             )
 
-        assert sa_email == "bunker-wif-sa@test-proj.iam.gserviceaccount.com"
-        client.session.close()
-
-    def test_existing_sa_email_provided(self):
-        """Pre-existing sa_email skips SA creation."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-        jwks = self._make_mock_jwks()
-
-        with (
-            patch.object(
-                client,
-                "_api_call_with_retry",
-                side_effect=[
-                    {"name": "operations/pool-op"},  # pool creation
-                    {"name": "operations/prov-op"},  # provider creation
-                ],
-            ),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
-        ):
-            sa_email, _ = client.setup_wif_infrastructure(
-                config=config,
-                project_number="123456",
-                jwks=jwks,
-                reuse_pool=False,
-                use_sa=True,
-                sa_email="existing-sa@proj.iam.gserviceaccount.com",
-            )
-
-        assert sa_email == "existing-sa@proj.iam.gserviceaccount.com"
-        client.session.close()
-
-    def test_reuse_pool_list_providers_error(self):
-        """Exception listing providers is caught and logged."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-        jwks = self._make_mock_jwks()
-
-        with (
-            patch.object(
-                client,
-                "_api_call",
-                side_effect=Exception("network error"),
-            ),
-            patch.object(
-                client,
-                "_api_call_with_retry",
-                return_value={"name": "operations/prov-op"},
-            ),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
-        ):
-            sa_email, _ = client.setup_wif_infrastructure(
-                config=config,
-                project_number="123456",
-                jwks=jwks,
-                reuse_pool=True,
-                use_sa=False,
-            )
-
-        assert sa_email is None
-        client.session.close()
-
-    def test_reuse_pool_delete_stale_provider_error(self):
-        """Exception deleting stale provider is caught and logged as warning."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-        jwks = self._make_mock_jwks()
-
-        stale_providers = {
-            "workloadIdentityPoolProviders": [
-                {"name": "projects/123/locations/global/workloadIdentityPools/pool/providers/bunker-x509-prov-old"},
-            ]
-        }
-
-        resp_500 = _mock_response(500)
-
-        api_call_count = 0
-
-        def mock_api_call(method, url, json_payload=None):
-            nonlocal api_call_count
-            api_call_count += 1
-            if api_call_count == 1:
-                return stale_providers  # GET providers list
-            # DELETE stale provider fails with HTTPError
-            resp_500.raise_for_status()
-
-        with (
-            patch.object(client, "_api_call", side_effect=mock_api_call),
-            patch.object(
-                client,
-                "_api_call_with_retry",
-                return_value={"name": "operations/prov-op"},
-            ),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_wait_for_wif_resource"),
-        ):
-            sa_email, _ = client.setup_wif_infrastructure(
-                config=config,
-                project_number="123456",
-                jwks=jwks,
-                reuse_pool=True,
-                use_sa=False,
-            )
-
-        assert sa_email is None
-        client.session.close()
-
-    def test_pool_already_exists_409(self):
-        """Pool creation returns 409."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-        jwks = self._make_mock_jwks()
-
-        resp_409 = _mock_response(409)
-
-        pool_call_done = False
-
-        def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
-            nonlocal pool_call_done
-            if "workloadIdentityPools?" in url and not pool_call_done:
-                pool_call_done = True
-                resp_409.raise_for_status()
-            elif "providers?" in url:
-                return {"name": "operations/prov-op"}
-            return None
-
-        with (
-            patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
-        ):
-            _, _ = client.setup_wif_infrastructure(
-                config=config,
-                project_number="123456",
-                jwks=jwks,
-                reuse_pool=False,
-                use_sa=False,
-            )
-
+        assert prov_id == config.provider_id
         client.session.close()
 
 
 # ---------------------------------------------------------------------------
-# apply_iam_bindings
+# apply_iam_bindings (service-account only, never mutates project IAM)
 # ---------------------------------------------------------------------------
 
 
 class TestApplyIamBindings:
-    def _make_mock_config(self):
-        config = MagicMock()
-        config.project_id = "test-proj"
-        return config
-
-    def test_sa_and_project_bindings(self):
-        """Applies both SA and project IAM bindings."""
+    def test_sa_binding_applied_without_touching_project_iam(self):
+        """Applies roles/iam.workloadIdentityUser on SA only (never calls projects:setIamPolicy)."""
         client = _make_client_with_token()
-        config = self._make_mock_config()
-
         call_log = []
 
         def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
             call_log.append((method, url, json_payload))
-            if "getIamPolicy" in url:
-                return {"bindings": []}
             return {"bindings": []}
 
         with patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry):
             client.apply_iam_bindings(
-                config=config,
                 project_number="123456",
                 workload_cn="bunker-workload-test",
                 pool_id="bunker-wif-pool",
-                sa_email="sa@test-proj.iam.gserviceaccount.com",
-                use_sa=True,
+                sa_email="sa@other-proj.iam.gserviceaccount.com",
             )
 
-        # Should have 4 calls: SA getIamPolicy, SA setIamPolicy, proj getIamPolicy, proj setIamPolicy
-        assert len(call_log) == 4
-        # First two are SA IAM
-        assert "serviceAccounts" in call_log[0][1]
-        assert "serviceAccounts" in call_log[1][1]
-        # Last two are project IAM
-        assert "setIamPolicy" in call_log[3][1] or "getIamPolicy" in call_log[2][1]
+        assert len(call_log) == 2
+        assert call_log[0][1].endswith("/projects/-/serviceAccounts/sa@other-proj.iam.gserviceaccount.com:getIamPolicy")
+        assert call_log[1][1].endswith("/projects/-/serviceAccounts/sa@other-proj.iam.gserviceaccount.com:setIamPolicy")
+        member = call_log[1][2]["policy"]["bindings"][0]["members"][0]
+        assert member == (
+            "principal://iam.googleapis.com/projects/123456/locations/global/"
+            "workloadIdentityPools/bunker-wif-pool/subject/bunker-workload-test"
+        )
         client.session.close()
 
-    def test_project_bindings_only_no_sa(self):
-        """Only project bindings when use_sa=False."""
+    def test_no_service_account_makes_zero_iam_api_calls(self):
+        """Direct WIF (--no-service-account) makes zero IAM policy mutations."""
         client = _make_client_with_token()
-        config = self._make_mock_config()
-
-        call_log = []
-
-        def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
-            call_log.append((method, url, json_payload))
-            if "getIamPolicy" in url:
-                return {"bindings": []}
-            return {}
-
-        with patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry):
+        with patch.object(client, "_api_call_with_retry") as mock_retry:
             client.apply_iam_bindings(
-                config=config,
                 project_number="123456",
                 workload_cn="bunker-workload-test",
                 pool_id="bunker-wif-pool",
                 sa_email=None,
-                use_sa=False,
             )
-
-        # Only 2 calls: proj getIamPolicy, proj setIamPolicy
-        assert len(call_log) == 2
+        mock_retry.assert_not_called()
         client.session.close()
 
     def test_sa_policy_none_defaults_to_empty(self):
-        """SA policy returns None → defaults to {}."""
+        """SA policy returns None → defaults to {} and adds binding."""
         client = _make_client_with_token()
-        config = self._make_mock_config()
-
         call_log = []
 
         def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
             call_log.append((method, url, json_payload))
             if "getIamPolicy" in url:
-                return None  # Simulate None response
+                return None
             return {}
 
         with patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry):
             client.apply_iam_bindings(
-                config=config,
                 project_number="123456",
                 workload_cn="bunker-workload-test",
                 pool_id="bunker-wif-pool",
                 sa_email="sa@test-proj.iam.gserviceaccount.com",
-                use_sa=True,
             )
 
-        # The setIamPolicy calls should have the binding added
-        sa_set_call = call_log[1]
-        assert sa_set_call[2] is not None
-        assert "policy" in sa_set_call[2]
-        client.session.close()
-
-    def test_project_member_uses_wif_principal_when_no_sa(self):
-        """Direct WIF principal binding when use_sa=False."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-
-        call_log = []
-
-        def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
-            call_log.append((method, url, json_payload))
-            if "getIamPolicy" in url:
-                return {"bindings": []}
-            return {}
-
-        with patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry):
-            client.apply_iam_bindings(
-                config=config,
-                project_number="123456",
-                workload_cn="bunker-workload-test",
-                pool_id="bunker-wif-pool",
-                sa_email=None,
-                use_sa=False,
-            )
-
-        # Check the setIamPolicy call has the WIF principal, not serviceAccount:
-        set_call = call_log[1]
-        policy = set_call[2]["policy"]
-        member = policy["bindings"][-1]["members"][0]
-        assert member.startswith("principal://")
-        client.session.close()
-
-    def test_project_member_uses_sa_when_use_sa(self):
-        """serviceAccount: prefix when use_sa=True."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-
-        call_log = []
-
-        def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
-            call_log.append((method, url, json_payload))
-            if "getIamPolicy" in url:
-                return {"bindings": []}
-            return {}
-
-        with patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry):
-            client.apply_iam_bindings(
-                config=config,
-                project_number="123456",
-                workload_cn="bunker-workload-test",
-                pool_id="bunker-wif-pool",
-                sa_email="sa@test-proj.iam.gserviceaccount.com",
-                use_sa=True,
-            )
-
-        # The project setIamPolicy call (4th) should use serviceAccount:
-        proj_set_call = call_log[3]
-        policy = proj_set_call[2]["policy"]
-        member = policy["bindings"][-1]["members"][0]
-        assert member.startswith("serviceAccount:")
+        assert "policy" in call_log[1][2]
         client.session.close()
 
     def test_prunes_deleted_service_account_members(self):
-        """Stale deleted member entries for the service account are pruned from policies."""
+        """Stale deleted member entries on the SA policy are pruned."""
         client = _make_client_with_token()
-        config = self._make_mock_config()
-
         call_log = []
         sa_email = "sa@test-proj.iam.gserviceaccount.com"
 
@@ -866,7 +472,7 @@ class TestApplyIamBindings:
                 return {
                     "bindings": [
                         {
-                            "role": "roles/browser",
+                            "role": "roles/iam.workloadIdentityUser",
                             "members": [
                                 f"deleted:serviceAccount:{sa_email}?uid=12345",
                                 "user:admin@example.com",
@@ -882,27 +488,21 @@ class TestApplyIamBindings:
 
         with patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry):
             client.apply_iam_bindings(
-                config=config,
                 project_number="123456",
                 workload_cn="bunker-workload-test",
                 pool_id="bunker-wif-pool",
                 sa_email=sa_email,
-                use_sa=True,
             )
 
-        # In both setIamPolicy calls, the deleted member must be removed
-        for call_idx in (1, 3):
-            set_call = call_log[call_idx]
-            policy = set_call[2]["policy"]
-            for binding in policy["bindings"]:
-                for member in binding["members"]:
-                    assert not (member.startswith("deleted:") and sa_email in member)
-
+        policy = call_log[1][2]["policy"]
+        for binding in policy["bindings"]:
+            for member in binding["members"]:
+                assert not (member.startswith("deleted:") and sa_email in member)
         client.session.close()
 
 
 # ---------------------------------------------------------------------------
-# _wait_for_lro — error in completed operation (lines 384-387)
+# _wait_for_lro — error in completed operation
 # ---------------------------------------------------------------------------
 
 
@@ -928,55 +528,6 @@ class TestWaitForLroError:
         client.session.close()
 
 
-# ---------------------------------------------------------------------------
-# setup_wif_infrastructure — SA non-409 error re-raises (line 528)
-# ---------------------------------------------------------------------------
-
-
-class TestSetupWifSaNon409:
-    def _make_mock_config(self):
-        config = MagicMock()
-        config.project_id = "test-proj"
-        config.pool_id = "bunker-wif-pool"
-        config.provider_id = "bunker-oidc-prov-123"
-        config.issuer_uri = "https://wif-bunker.internal/bunker-oidc-prov-123"
-        config.sa_name = "bunker-wif-sa"
-        return config
-
-    def _make_mock_jwks(self):
-        return {"keys": [{"kty": "EC", "crv": "P-256", "x": "a", "y": "b", "alg": "ES256", "kid": "k1", "use": "sig"}]}
-
-    def test_sa_creation_non_409_error_reraises(self):
-        """SA creation returns non-409 HTTPError -> re-raised, not swallowed."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-        jwks = self._make_mock_jwks()
-
-        resp_500 = _mock_response(500)
-
-        def mock_api_call_with_retry(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
-            if "serviceAccounts" in url:
-                resp_500.raise_for_status()
-            return {"name": "operations/pool-op"}
-
-        with (
-            patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
-            pytest.raises(requests.HTTPError),
-        ):
-            client.setup_wif_infrastructure(
-                config=config,
-                project_number="123456",
-                jwks=jwks,
-                reuse_pool=False,
-                use_sa=True,
-            )
-
-        client.session.close()
-
-
 class TestSetupWifPoolNon409:
     def _make_mock_config(self):
         config = MagicMock()
@@ -984,7 +535,6 @@ class TestSetupWifPoolNon409:
         config.pool_id = "bunker-wif-pool"
         config.provider_id = "bunker-oidc-prov-123"
         config.issuer_uri = "https://wif-bunker.internal/bunker-oidc-prov-123"
-        config.sa_name = "bunker-wif-sa"
         return config
 
     def _make_mock_jwks(self):
@@ -1007,7 +557,6 @@ class TestSetupWifPoolNon409:
             patch.object(client, "_api_call_with_retry", side_effect=mock_api_call_with_retry),
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
             pytest.raises(requests.HTTPError),
         ):
             client.setup_wif_infrastructure(
@@ -1015,58 +564,8 @@ class TestSetupWifPoolNon409:
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=False,
-                use_sa=False,
             )
 
-        client.session.close()
-
-
-class TestSetupWifProviderListHTTPError:
-    def _make_mock_config(self):
-        config = MagicMock()
-        config.project_id = "test-proj"
-        config.pool_id = "bunker-wif-pool"
-        config.provider_id = "bunker-oidc-prov-123"
-        config.issuer_uri = "https://wif-bunker.internal/bunker-oidc-prov-123"
-        config.sa_name = "bunker-wif-sa"
-        return config
-
-    def _make_mock_jwks(self):
-        return {"keys": [{"kty": "EC", "crv": "P-256", "x": "a", "y": "b", "alg": "ES256", "kid": "k1", "use": "sig"}]}
-
-    def test_provider_list_http_error_logged_as_warning(self):
-        """HTTPError listing providers in reuse_pool mode is caught and logged."""
-        client = _make_client_with_token()
-        config = self._make_mock_config()
-        jwks = self._make_mock_jwks()
-
-        resp_403 = _mock_response(403)
-
-        def mock_api_call(method, url, json_payload=None):
-            if "/providers" in url and method == "GET":
-                resp_403.raise_for_status()
-            return {"name": "operations/del-op"}
-
-        with (
-            patch.object(client, "_api_call", side_effect=mock_api_call),
-            patch.object(
-                client,
-                "_api_call_with_retry",
-                return_value={"name": "operations/prov-op"},
-            ),
-            patch.object(client, "_wait_for_lro"),
-            patch.object(client, "_wait_for_wif_resource"),
-            patch("wif_bunker.gcp_client.time.sleep"),
-        ):
-            sa_email, _ = client.setup_wif_infrastructure(
-                config=config,
-                project_number="123456",
-                jwks=jwks,
-                reuse_pool=True,
-                use_sa=False,
-            )
-
-        assert sa_email is None
         client.session.close()
 
 
@@ -1077,7 +576,6 @@ class TestSetupWifProviderReuseAndPatch:
         config.pool_id = "bunker-ci-pool"
         config.provider_id = "bunker-ci-oidc"
         config.issuer_uri = "https://wif-bunker.internal/bunker-ci-oidc"
-        config.sa_name = "bunker-wif-sa"
         return config
 
     def _make_mock_jwks(self):
@@ -1093,17 +591,14 @@ class TestSetupWifProviderReuseAndPatch:
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
         ):
-            sa_email, prov_id = client.setup_wif_infrastructure(
+            prov_id = client.setup_wif_infrastructure(
                 config=config,
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=True,
-                use_sa=True,
-                sa_email="sa@test-proj.iam.gserviceaccount.com",
                 reuse_provider=True,
             )
 
-        assert sa_email == "sa@test-proj.iam.gserviceaccount.com"
         assert prov_id == "bunker-ci-oidc"
         mock_retry.assert_called_once()
         assert mock_retry.call_args[0][0] == "PATCH"
@@ -1129,12 +624,11 @@ class TestSetupWifProviderReuseAndPatch:
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
         ):
-            _, prov_id = client.setup_wif_infrastructure(
+            prov_id = client.setup_wif_infrastructure(
                 config=config,
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=True,
-                use_sa=False,
                 reuse_provider=True,
             )
 
@@ -1162,12 +656,11 @@ class TestSetupWifProviderReuseAndPatch:
             patch.object(client, "_wait_for_lro"),
             patch.object(client, "_wait_for_wif_resource"),
         ):
-            _, prov_id = client.setup_wif_infrastructure(
+            prov_id = client.setup_wif_infrastructure(
                 config=config,
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=True,
-                use_sa=False,
                 reuse_provider=False,
             )
 
@@ -1194,14 +687,12 @@ class TestSetupWifProviderReuseAndPatch:
                 project_number="123456",
                 jwks=jwks,
                 reuse_pool=True,
-                use_sa=False,
                 reuse_provider=False,
             )
         client.session.close()
 
     def test_apply_iam_bindings_skips_set_when_already_bound(self):
         client = _make_client_with_token()
-        config = self._make_mock_config()
         wif_principal = (
             "principal://iam.googleapis.com/projects/123456/locations/global/"
             "workloadIdentityPools/bunker-ci-pool/subject/bunker-ci-workload"
@@ -1212,21 +703,16 @@ class TestSetupWifProviderReuseAndPatch:
 
         def side_effect(method, url, json_payload=None, *, retry_on_propagation=False, timeout=900):
             calls.append((method, url))
-            if "serviceAccounts" in url:
-                return {"bindings": [{"role": "roles/iam.workloadIdentityUser", "members": [wif_principal]}]}
-            return {"bindings": [{"role": "roles/browser", "members": [f"serviceAccount:{sa_email}"]}]}
+            return {"bindings": [{"role": "roles/iam.workloadIdentityUser", "members": [wif_principal]}]}
 
         with patch.object(client, "_api_call_with_retry", side_effect=side_effect):
             client.apply_iam_bindings(
-                config=config,
                 project_number="123456",
                 workload_cn="bunker-ci-workload",
                 pool_id="bunker-ci-pool",
                 sa_email=sa_email,
-                use_sa=True,
             )
 
-        # Only the two getIamPolicy reads should run; zero setIamPolicy writes!
-        assert len(calls) == 2
-        assert all("getIamPolicy" in url for _, url in calls)
+        assert len(calls) == 1
+        assert calls[0][1].endswith(":getIamPolicy")
         client.session.close()

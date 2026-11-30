@@ -23,8 +23,8 @@ class TestSetupFullWorkflow:
         mock_client = MagicMock()
         mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
         mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
-        mock_client.ensure_project.return_value = "123456"
-        mock_client.setup_wif_infrastructure.return_value = (None, "bunker-oidc-prov-999")
+        mock_client.get_project_number.return_value = "123456"
+        mock_client.setup_wif_infrastructure.return_value = "bunker-oidc-prov-999"
         mock_client.apply_iam_bindings.return_value = None
 
         bunker_path = tmp_path / "bunker.json"
@@ -40,7 +40,7 @@ class TestSetupFullWorkflow:
                 "software",
                 "--software-key-file",
                 str(sample_software_pem_file),
-                "--use-project",
+                "--project",
                 "my-proj",
                 "--use-pool",
                 "my-pool",
@@ -49,7 +49,6 @@ class TestSetupFullWorkflow:
                 str(bunker_path),
                 "--adc-file",
                 str(adc_path),
-                "--write-executable-adc",
                 "--executable-cache-file",
                 str(cache_path),
                 "--skip-verify",
@@ -57,8 +56,7 @@ class TestSetupFullWorkflow:
         ):
             _main_impl()
 
-        mock_client.ensure_project.assert_called_once_with("my-proj")
-        mock_client.enable_apis.assert_not_called()
+        mock_client.get_project_number.assert_called_once_with("my-proj")
         assert bunker_path.exists()
         assert adc_path.exists()
 
@@ -72,12 +70,14 @@ class TestSetupFullWorkflow:
         assert adc_data["credential_source"]["executable"]["output_file"] == str(cache_path.resolve())
 
     @patch("wif_bunker.cli.GCPClient")
-    def test_setup_use_provider_patches_in_place(self, mock_gcp_cls, tmp_path, sample_software_pem_file):
+    def test_setup_infers_project_from_sa_and_patches_provider_in_place(
+        self, mock_gcp_cls, tmp_path, sample_software_pem_file
+    ):
         mock_client = MagicMock()
         mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
         mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
-        mock_client.ensure_project.return_value = "123456"
-        mock_client.setup_wif_infrastructure.return_value = ("sa@my-proj.iam.gserviceaccount.com", "bunker-ci-oidc")
+        mock_client.get_project_number.return_value = "123456"
+        mock_client.setup_wif_infrastructure.return_value = "bunker-ci-oidc"
         mock_client.apply_iam_bindings.return_value = None
 
         bunker_path = tmp_path / "bunker.json"
@@ -89,14 +89,12 @@ class TestSetupFullWorkflow:
                 "setup",
                 "--software-key-file",
                 str(sample_software_pem_file),
-                "--use-project",
-                "my-proj",
                 "--use-pool",
                 "bunker-ci-pool",
                 "--use-provider",
                 "bunker-ci-oidc",
-                "--use-service-account",
-                "sa@my-proj.iam.gserviceaccount.com",
+                "--service-account",
+                "sa@my-inferred-proj.iam.gserviceaccount.com",
                 "--subject",
                 "bunker-ci-workload",
                 "--config",
@@ -108,13 +106,14 @@ class TestSetupFullWorkflow:
         ):
             _main_impl()
 
+        mock_client.get_project_number.assert_called_once_with("my-inferred-proj")
+        mock_client.verify_service_account_exists.assert_called_once_with("sa@my-inferred-proj.iam.gserviceaccount.com")
         kwargs = mock_client.setup_wif_infrastructure.call_args.kwargs
         assert kwargs["reuse_pool"] is True
         assert kwargs["reuse_provider"] is True
         assert kwargs["config"].provider_id == "bunker-ci-oidc"
         assert kwargs["config"].issuer_uri == "https://wif-bunker.internal/bunker-ci-oidc"
         assert kwargs["config"].subject == "bunker-ci-workload"
-        # Executable adc.json is written by default with a sibling cache file
         assert adc_path.exists()
         adc_data = json.loads(adc_path.read_text(encoding="utf-8"))
         assert adc_data["credential_source"]["executable"]["output_file"] == str(
@@ -122,7 +121,7 @@ class TestSetupFullWorkflow:
         )
 
     @patch("wif_bunker.cli.GCPClient")
-    def test_setup_create_project_with_sa_and_live_verify(
+    def test_setup_with_project_number_and_live_verify_403_tolerated(
         self,
         mock_gcp_cls,
         tmp_path,
@@ -131,24 +130,17 @@ class TestSetupFullWorkflow:
         mock_client = MagicMock()
         mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
         mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
-        mock_client.ensure_project.return_value = "654321"
-        mock_client.setup_wif_infrastructure.return_value = (
-            "my-sa@new-proj.iam.gserviceaccount.com",
-            "bunker-oidc-prov-777",
-        )
+        mock_client.setup_wif_infrastructure.return_value = "bunker-oidc-prov-777"
         mock_client.apply_iam_bindings.return_value = None
 
         bunker_path = tmp_path / "bunker.json"
-        mock_proj_resp = MagicMock()
-        mock_proj_resp.json.return_value = {"name": "New Project"}
-        mock_authed_session = MagicMock()
-        mock_authed_session.get.return_value = mock_proj_resp
+        resp_403 = MagicMock(status_code=403)
+        err_403 = requests.exceptions.HTTPError("forbidden", response=resp_403)
 
         with (
             patch("wif_bunker.cli.mint_google_access_token", return_value=("ya29.tok", 9999999999)),
             patch("wif_bunker.agent.mint_google_access_token", return_value=("ya29.tok", 9999999999)),
-            patch("wif_bunker.oidc.requests.get", return_value=mock_proj_resp),
-            patch("wif_bunker.cli.AuthorizedSession", return_value=mock_authed_session),
+            patch("wif_bunker.cli.verify_project_access", side_effect=err_403),
             patch(
                 "sys.argv",
                 [
@@ -156,12 +148,12 @@ class TestSetupFullWorkflow:
                     "setup",
                     "--software-key-file",
                     str(sample_software_pem_file),
-                    "--create-project",
-                    "new-proj",
+                    "--project-number",
+                    "654321",
                     "--create-pool",
                     "new-pool",
-                    "--create-service-account",
-                    "my-sa",
+                    "--service-account",
+                    "my-sa@existing-proj.iam.gserviceaccount.com",
                     "--config",
                     str(bunker_path),
                     "--adc-file",
@@ -171,11 +163,53 @@ class TestSetupFullWorkflow:
         ):
             _main_impl()
 
-        mock_client.enable_apis.assert_called_once()
+        mock_client.get_project_number.assert_not_called()
         assert bunker_path.exists()
         assert (tmp_path / "adc.json").exists()
-        # Temporary verification ADC file should be cleaned up
         assert not (tmp_path / ".adc-verify.json").exists()
+
+    def test_setup_skip_gcp_zero_admin_api_calls(self, tmp_path, sample_software_pem_file):
+        bunker_path = tmp_path / "bunker.json"
+        adc_path = tmp_path / "adc.json"
+        with (
+            patch("wif_bunker.cli.GCPClient") as mock_gcp_cls,
+            patch(
+                "sys.argv",
+                [
+                    "wif-bunker",
+                    "setup",
+                    "--skip-gcp",
+                    "--software-key-file",
+                    str(sample_software_pem_file),
+                    "--project-number",
+                    "987654321",
+                    "--service-account",
+                    "gam-sa@corp-proj.iam.gserviceaccount.com",
+                    "--use-pool",
+                    "corp-pool",
+                    "--use-provider",
+                    "corp-oidc-prov",
+                    "--subject",
+                    "gam-vm-01",
+                    "--config",
+                    str(bunker_path),
+                    "--adc-file",
+                    str(adc_path),
+                    "--skip-verify",
+                ],
+            ),
+        ):
+            _main_impl()
+
+        mock_gcp_cls.assert_not_called()
+        saved = json.loads(bunker_path.read_text(encoding="utf-8"))
+        assert saved["project_id"] == "corp-proj"
+        assert saved["project_number"] == "987654321"
+        assert saved["pool_id"] == "corp-pool"
+        assert saved["provider_id"] == "corp-oidc-prov"
+        assert saved["subject"] == "gam-vm-01"
+        assert saved["service_account_email"] == "gam-sa@corp-proj.iam.gserviceaccount.com"
+        assert adc_path.exists()
 
 
 class TestMainExceptionHandlers:
@@ -319,22 +353,19 @@ class TestSignerArgBuildingAndMiscCli:
         mock_client = MagicMock()
         mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
         mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
-        mock_client.ensure_project.return_value = "999"
-        mock_client.setup_wif_infrastructure.return_value = (None, "custom-prov")
+        mock_client.get_project_number.return_value = "999"
+        mock_client.setup_wif_infrastructure.return_value = "custom-prov"
         mock_client.apply_iam_bindings.return_value = None
 
         monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/orig/creds.json")
         bunker_path = tmp_path / "bunker.json"
         mock_proj_resp = MagicMock()
         mock_proj_resp.json.return_value = {"name": "Custom Proj"}
-        mock_authed_session = MagicMock()
-        mock_authed_session.get.return_value = mock_proj_resp
 
         with (
             patch("wif_bunker.cli.mint_google_access_token", return_value=("ya29.tok", 9999999999)),
             patch("wif_bunker.agent.mint_google_access_token", return_value=("ya29.tok", 9999999999)),
             patch("wif_bunker.oidc.requests.get", return_value=mock_proj_resp),
-            patch("wif_bunker.cli.AuthorizedSession", return_value=mock_authed_session),
             patch("wif_bunker.cli.set_redaction") as mock_redact,
             patch(
                 "sys.argv",
@@ -369,7 +400,6 @@ class TestSignerArgBuildingAndMiscCli:
         assert mock_client.setup_wif_infrastructure.call_args.kwargs["config"].issuer_uri == (
             "https://custom.issuer.internal/test"
         )
-        # Original GOOGLE_APPLICATION_CREDENTIALS restored after Step 6 verification
         import os
 
         assert os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") == "/orig/creds.json"
@@ -381,8 +411,8 @@ class TestSignerArgBuildingAndMiscCli:
         mock_client = MagicMock()
         mock_gcp_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
         mock_gcp_cls.return_value.__exit__ = MagicMock(return_value=False)
-        mock_client.ensure_project.return_value = "123456"
-        mock_client.setup_wif_infrastructure.return_value = ("sa@my-proj.iam.gserviceaccount.com", "bunker-prov")
+        mock_client.get_project_number.return_value = "123456"
+        mock_client.setup_wif_infrastructure.return_value = "bunker-prov"
 
         with patch(
             "sys.argv",
@@ -391,8 +421,8 @@ class TestSignerArgBuildingAndMiscCli:
                 "setup",
                 "--software-key-file",
                 str(sample_software_pem_file),
-                "--use-project",
-                "my-proj",
+                "--service-account",
+                "sa@my-proj-123.iam.gserviceaccount.com",
                 "--use-pool",
                 "my-pool",
                 "--skip-verify",

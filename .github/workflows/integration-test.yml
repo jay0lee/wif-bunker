@@ -370,21 +370,22 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "SIGNER_FLAGS=--signer windows-certstore --windows-thumbprint $($cert.Thumbprint)"
 
       # ──────────────────────────────────────────────────────────────────
-      # Test 1: Setup (reuses static project, pool, SA & PATCHes static provider)
+      # Test 1: Export JWKS + Setup (infers project from --service-account & PATCHes static provider)
       # ──────────────────────────────────────────────────────────────────
-      - name: "WIF Bunker: setup (with static SA & in-place provider PATCH)"
+      - name: "WIF Bunker: jwk + setup (with static SA & in-place provider PATCH)"
         run: |
           WIF_CMD="${{ inputs.wif_bunker_cmd || '${PYTHON} -m wif_bunker' }}"
+          $WIF_CMD jwk $SIGNER_FLAGS > "$RUNNER_TEMP/jwks.json"
+          "${PYTHON}" -c "import json, sys; d = json.load(open(sys.argv[1], encoding='utf-8')); assert d['keys'][0]['kty']" "$RUNNER_TEMP/jwks.json"
+
           $WIF_CMD setup \
             --debug \
             --use-adc \
-            --use-project="$TEST_PROJECT" \
             --use-pool="$POOL_ID" \
             --use-provider="$PROVIDER_ID" \
-            --use-service-account="$BUNKER_SA" \
+            --service-account="$BUNKER_SA" \
             --subject="$WORKLOAD_SUBJECT" \
             --config "$RUNNER_TEMP/bunker.json" \
-            --write-executable-adc \
             --adc-file "$RUNNER_TEMP/adc-exec.json" \
             --executable-cache-file "$RUNNER_TEMP/jwt-cache.json" \
             $SIGNER_FLAGS
@@ -457,7 +458,7 @@ jobs:
           WIF_CMD="${{ inputs.wif_bunker_cmd || '${PYTHON} -m wif_bunker' }}"
           $WIF_CMD setup \
             --use-adc \
-            --use-project="$TEST_PROJECT" \
+            --project="$TEST_PROJECT" \
             --use-pool="$POOL_ID" \
             --use-provider="$PROVIDER_ID" \
             --no-service-account \

@@ -14,7 +14,7 @@ from typing import Any
 import google.auth
 import google.auth.exceptions
 import requests
-from google.auth.transport.requests import AuthorizedSession
+from google.auth.transport.requests import Request as GoogleAuthRequest
 
 from wif_bunker import __version__
 from wif_bunker.agent import run_agent_foreground, start_agent
@@ -26,7 +26,7 @@ from wif_bunker.config import (
     SIGNER_TYPES,
     BunkerConfig,
     WorkloadConfig,
-    default_config_dir,
+    infer_project_from_sa_email,
     resolve_config_path,
 )
 from wif_bunker.gcp_client import GCPClient
@@ -52,6 +52,7 @@ from wif_bunker.utils import (
     _CleanFormatter,
     format_env_cmd,
     format_unset_env_cmd,
+    persist_env_vars,
     preflight_check_write_access,
     set_redaction,
     with_retries,
@@ -291,18 +292,40 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     _add_signer_args(p_setup)
 
-    gcp_group = p_setup.add_argument_group("GCP project, pool & service account options")
-    proj_grp = gcp_group.add_mutually_exclusive_group()
-    proj_grp.add_argument("--use-project", metavar="PROJECT_ID", help="Reuse an existing GCP project.")
-    proj_grp.add_argument("--create-project", metavar="PROJECT_ID", help="Create a new GCP project with this ID.")
-
+    gcp_group = p_setup.add_argument_group("GCP service account, project & WIF pool options")
     sa_grp = gcp_group.add_mutually_exclusive_group()
-    sa_grp.add_argument("--use-service-account", metavar="SA_EMAIL", help="Reuse an existing service account email.")
-    sa_grp.add_argument("--create-service-account", metavar="SA_NAME", help="Create a service account with this name.")
+    sa_grp.add_argument(
+        "--service-account",
+        dest="service_account",
+        metavar="SA_EMAIL",
+        help="Existing GCP service account email to bind (e.g. my-sa@my-proj.iam.gserviceaccount.com).",
+    )
+    sa_grp.add_argument(
+        "--use-service-account",
+        dest="service_account",
+        help=argparse.SUPPRESS,  # Kept for backwards compatibility
+    )
     sa_grp.add_argument(
         "--no-service-account",
         action="store_true",
-        help="Skip service account creation — authenticate directly as the federated WIF principal.",
+        help="Authenticate directly as the federated WIF identity (no service account impersonation).",
+    )
+
+    gcp_group.add_argument(
+        "--project",
+        dest="project",
+        metavar="PROJECT_ID",
+        help="Existing GCP project ID for the WIF pool (inferred automatically from --service-account when omitted).",
+    )
+    gcp_group.add_argument(
+        "--use-project",
+        dest="project",
+        help=argparse.SUPPRESS,  # Kept for backwards compatibility
+    )
+    gcp_group.add_argument(
+        "--project-number",
+        metavar="NUMBER",
+        help="GCP project number (optional; avoids resourcemanager.projects.get or required with --skip-gcp).",
     )
 
     pool_grp = gcp_group.add_mutually_exclusive_group()
@@ -329,8 +352,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--issuer-uri",
         help="Custom OIDC 'iss' URI (must start with https://; never fetched by Google).",
     )
-    gcp_group.add_argument("--gcp-folder", dest="folder", metavar="FOLDER_ID", help="GCP folder ID for new project.")
-    gcp_group.add_argument("--folder", dest="folder", help=argparse.SUPPRESS)
+    gcp_group.add_argument(
+        "--skip-gcp",
+        action="store_true",
+        help=(
+            "Do not make GCP admin API calls — write bunker.json and adc.json locally "
+            "for a WIF pool/provider already provisioned by an admin or Terraform."
+        ),
+    )
     gcp_group.add_argument(
         "--use-adc",
         action="store_true",
@@ -434,6 +463,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--unset",
         action="store_true",
         help="Print commands to unset WIF Bunker ADC environment variables.",
+    )
+    p_env.add_argument(
+        "--persist",
+        action="store_true",
+        help=(
+            "Persist environment variables for future sessions "
+            "(Windows User env vars or ~/.zshrc / ~/.bashrc; combine with --unset to remove)."
+        ),
+    )
+
+    # ── jwk ──
+    p_jwk = subparsers.add_parser(
+        "jwk",
+        parents=[common],
+        help="Export your hardware key's public JWKS JSON (for admins or Terraform).",
+    )
+    _add_signer_args(p_jwk)
+    p_jwk.add_argument(
+        "--config",
+        default=None,
+        help="Optional existing bunker.json to export the saved public JWKS from.",
+    )
+    p_jwk.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional file path to write JWKS JSON (default: stdout).",
     )
 
     # ── status ──
@@ -546,7 +602,7 @@ def _resolve_self_command() -> str:
 
 def _verify_setup_end_to_end(bunker_cfg: BunkerConfig, signer: Any, bunker_path: Path) -> None:
     """Run live OIDC STS exchange + localhost agent ADC verification after setup."""
-    logger.info("=== 6) Verifying End-to-End OIDC WIF Authentication ===")
+    logger.info("=== 5) Verifying End-to-End OIDC WIF Authentication ===")
 
     @with_retries(
         max_attempts=15,
@@ -554,19 +610,25 @@ def _verify_setup_end_to_end(bunker_cfg: BunkerConfig, signer: Any, bunker_path:
         retryable_exceptions=(google.auth.exceptions.RefreshError, google.auth.exceptions.OAuthError),
         retry_msg="Waiting for WIF/IAM propagation",
     )
-    def _verify_exchange() -> dict[str, Any]:
+    def _mint_with_retry() -> str:
         token, _exp = mint_google_access_token(
             bunker_cfg,
             signer,
             scopes=["https://www.googleapis.com/auth/cloud-platform"],
         )
-        return verify_project_access(token, bunker_cfg.project_id, timeout=15)
+        return token
 
-    proj_result = _verify_exchange()
-    logger.info("%s Direct OIDC STS exchange + GCP API call succeeded!", SYM_OK)
-    logger.info("   Target Project:   %s", proj_result.get("name"))
+    token = _mint_with_retry()
+    logger.info("%s Direct OIDC STS token exchange succeeded!", SYM_OK)
     if bunker_cfg.service_account_email:
         logger.info("   Service Account:  %s", bunker_cfg.service_account_email)
+    try:
+        proj_result = verify_project_access(token, bunker_cfg.project_id, timeout=15)
+        logger.info("   Target Project:   %s", proj_result.get("name"))
+    except requests.exceptions.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 403:
+            raise
+        logger.info("   (Skipped resourcemanager.projects.get check — normal for least-privilege service accounts)")
 
     # Also prove standard google-auth ADC works against our localhost agent
     verify_adc_path = bunker_path.parent / ".adc-verify.json"
@@ -582,13 +644,8 @@ def _verify_setup_end_to_end(bunker_cfg: BunkerConfig, signer: Any, bunker_path:
     try:
         os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(tmp_adc)
         adc_creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        authed = AuthorizedSession(adc_creds)
-        api_res = authed.get(
-            f"https://cloudresourcemanager.googleapis.com/v1/projects/{bunker_cfg.project_id}",
-            timeout=30,
-        )
-        api_res.raise_for_status()
-        logger.info("%s Stock google-auth ADC via localhost agent succeeded!", SYM_OK)
+        adc_creds.refresh(GoogleAuthRequest())
+        logger.info("%s Stock google-auth ADC verification succeeded!", SYM_OK)
     finally:
         if prev_gac is None:
             os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
@@ -605,12 +662,122 @@ def _verify_setup_end_to_end(bunker_cfg: BunkerConfig, signer: Any, bunker_path:
                 pass
 
 
-def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Execute ``wif-bunker setup``."""
+def _validate_setup_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Validate flag combinations and infer ``args.project`` from ``--service-account``."""
     if args.use_adc and args.client_secrets_file:
         parser.error("--use-adc and --client-secrets-file are mutually exclusive.")
     if args.issuer_uri and not args.issuer_uri.startswith("https://"):
         parser.error("--issuer-uri must start with 'https://'.")
+    if not args.project and args.service_account:
+        args.project = infer_project_from_sa_email(args.service_account)
+
+    if args.skip_gcp:
+        if not args.project_number:
+            parser.error("--skip-gcp requires --project-number.")
+        if not args.service_account and not args.no_service_account:
+            parser.error("--skip-gcp requires --service-account SA_EMAIL (or --no-service-account).")
+        if not args.project:
+            parser.error("--skip-gcp requires --project PROJECT_ID (or a standard --service-account email).")
+        if not args.use_provider and not args.create_provider:
+            parser.error("--skip-gcp requires --use-provider PROVIDER_ID matching the pre-created WIF provider.")
+        return
+
+    if not _is_interactive():
+        if not args.service_account and not args.no_service_account:
+            parser.error("Please specify --service-account SA_EMAIL (or --no-service-account).")
+        if not args.project:
+            parser.error("Please specify --project PROJECT_ID (could not infer from --service-account).")
+
+
+def _apply_workload_overrides(args: argparse.Namespace, config: WorkloadConfig) -> None:
+    """Apply pool, provider, subject, and issuer CLI overrides onto *config*."""
+    if args.use_pool:
+        config.pool_id = args.use_pool
+    elif args.create_pool:
+        config.pool_id = args.create_pool
+    if args.use_provider:
+        config.provider_id = args.use_provider
+        config.issuer_uri = f"https://wif-bunker.internal/{config.provider_id}"
+    elif args.create_provider:
+        config.provider_id = args.create_provider
+        config.issuer_uri = f"https://wif-bunker.internal/{config.provider_id}"
+    if args.subject:
+        config.subject = args.subject
+    if args.issuer_uri:
+        config.issuer_uri = args.issuer_uri
+
+
+def _provision_gcp_wif(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    config: WorkloadConfig,
+    jwks: dict[str, Any],
+) -> tuple[str, str | None, str]:
+    """Configure WIF Pool, OIDC Provider, and SA IAM binding (or skip when ``--skip-gcp`` is set)."""
+    if args.skip_gcp:
+        config.project_id = args.project
+        project_number = str(args.project_number)
+        sa_email = None if args.no_service_account else args.service_account
+        logger.info("=== 2) Skipping GCP Admin API Calls (--skip-gcp) ===")
+        logger.info("    Project:        %s (%s)", config.project_id, project_number)
+        logger.info("    WIF Pool:       %s", config.pool_id)
+        logger.info("    WIF Provider:   %s", config.provider_id)
+        logger.info("    Issuer URI:     %s", config.issuer_uri)
+        logger.info("    Subject (sub):  %s", config.subject)
+        if sa_email:
+            logger.info("    Service Acct:   %s", sa_email)
+        return project_number, sa_email, config.provider_id
+
+    with GCPClient(
+        use_adc=args.use_adc,
+        client_secrets_file=args.client_secrets_file,
+    ) as client:
+        if _is_interactive() and (not args.project or (not args.service_account and not args.no_service_account)):
+            prompt_gcp_targets(args, client)
+            if not args.project and args.service_account:
+                args.project = infer_project_from_sa_email(args.service_account)
+        if not args.project:
+            parser.error("Please specify --project PROJECT_ID.")
+        if not args.service_account and not args.no_service_account:
+            parser.error("Please specify --service-account SA_EMAIL (or --no-service-account).")
+
+        config.project_id = args.project
+        sa_email = None if args.no_service_account else args.service_account
+
+        # Step 2: Verify existing GCP project & service account
+        logger.info("=== 2) Using GCP Project: %s ===", config.project_id)
+        project_number = (
+            str(args.project_number) if args.project_number else client.get_project_number(config.project_id)
+        )
+        logger.info("    Project number: %s", project_number)
+        if sa_email:
+            client.verify_service_account_exists(sa_email)
+            logger.info("    Service account: %s", sa_email)
+
+        # Step 3: WIF Pool + Static-JWKS OIDC Provider
+        logger.info("=== 3) Configuring Static-JWKS OIDC WIF Provider ===")
+        provider_id = client.setup_wif_infrastructure(
+            config=config,
+            project_number=project_number,
+            jwks=jwks,
+            reuse_pool=bool(args.use_pool),
+            reuse_provider=bool(args.use_provider),
+        )
+
+        # Step 4: Service Account IAM Binding
+        logger.info("=== 4) Applying Service Account IAM Binding ===")
+        client.apply_iam_bindings(
+            project_number=project_number,
+            workload_cn=config.subject,
+            pool_id=config.pool_id,
+            sa_email=sa_email,
+        )
+    return project_number, sa_email, provider_id
+
+
+def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Execute ``wif-bunker setup``."""
+    _validate_setup_args(args, parser)
 
     signer_cfg = _signer_config_from_args(args, parser)
     bunker_path = resolve_config_path(args.config, for_setup=True).resolve()
@@ -627,88 +794,9 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     logger.info("    Algorithm: %s", jwk_entry["alg"])
     logger.info("    Key ID:    %s", jwk_entry["kid"])
 
-    # Configure GCP resource names (prompting interactively when flags were omitted)
     config = WorkloadConfig()
-    prompted_existing_project = (
-        prompt_gcp_targets(args, default_generated_project_id=config.project_id) if _is_interactive() else False
-    )
-    if args.use_project:
-        config.project_id = args.use_project
-    elif args.create_project:
-        config.project_id = args.create_project
-    if args.use_pool:
-        config.pool_id = args.use_pool
-    elif args.create_pool:
-        config.pool_id = args.create_pool
-    if args.use_provider:
-        config.provider_id = args.use_provider
-        config.issuer_uri = f"https://wif-bunker.internal/{config.provider_id}"
-    elif args.create_provider:
-        config.provider_id = args.create_provider
-        config.issuer_uri = f"https://wif-bunker.internal/{config.provider_id}"
-    if args.subject:
-        config.subject = args.subject
-    if args.issuer_uri:
-        config.issuer_uri = args.issuer_uri
-    if args.create_service_account:
-        config.sa_name = args.create_service_account
-
-    use_sa = not args.no_service_account
-    sa_email = args.use_service_account
-    reuse_pool = bool(args.use_pool)
-    reuse_provider = bool(args.use_provider)
-
-    with GCPClient(
-        use_adc=args.use_adc,
-        client_secrets_file=args.client_secrets_file,
-    ) as client:
-        # Step 2: Project & APIs
-        required_apis = [
-            "iam.googleapis.com",
-            "sts.googleapis.com",
-            "iamcredentials.googleapis.com",
-            "cloudresourcemanager.googleapis.com",
-        ]
-        if args.use_project:
-            logger.info("=== 2) Using Existing GCP Project: %s ===", config.project_id)
-            project_number = client.ensure_project(config.project_id)
-            logger.info("    Project number: %s", project_number)
-            if prompted_existing_project:
-                try:
-                    client.enable_apis(project_number, required_apis)
-                except requests.exceptions.HTTPError as exc:
-                    if exc.response is None or exc.response.status_code != 403:
-                        raise
-                    logger.debug("Skipping enable_apis (403); assuming APIs are already enabled.")
-        else:
-            logger.info("=== 2) Creating GCP Project (%s) ===", config.project_id)
-            project_number = client.ensure_project(config.project_id, folder=args.folder)
-            logger.info("=== 2b) Enabling Required APIs ===")
-            client.enable_apis(project_number, required_apis)
-
-        # Step 3: SA + WIF Pool + Static-JWKS OIDC Provider
-        logger.info("=== 3) Configuring Static-JWKS OIDC WIF Provider ===")
-        sa_email, provider_id = client.setup_wif_infrastructure(
-            config=config,
-            project_number=project_number,
-            jwks=jwks,
-            reuse_pool=reuse_pool,
-            use_sa=use_sa,
-            sa_email=sa_email,
-            sa_name=config.sa_name if args.create_service_account else None,
-            reuse_provider=reuse_provider,
-        )
-
-        # Step 4: IAM Bindings
-        logger.info("=== 4) Applying IAM Bindings ===")
-        client.apply_iam_bindings(
-            config=config,
-            project_number=project_number,
-            workload_cn=config.subject,
-            pool_id=config.pool_id,
-            sa_email=sa_email,
-            use_sa=use_sa,
-        )
+    _apply_workload_overrides(args, config)
+    project_number, sa_email, provider_id = _provision_gcp_wif(args, parser, config, jwks)
 
     # Step 5: Write bunker.json (+ optional executable adc.json)
     audience = (
@@ -724,7 +812,7 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
         audience=audience,
         issuer_uri=config.issuer_uri,
         subject=config.subject,
-        service_account_email=sa_email if use_sa else None,
+        service_account_email=sa_email,
         signer=signer_cfg,
         public_jwk=jwk_entry,
     )
@@ -754,10 +842,10 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
         logger.info("Ready to use immediately (1 HW sign/hour):")
         if sys.platform == "win32":
             logger.info("  wif-bunker env | Invoke-Expression")
+            logger.info("  (Tip: run 'wif-bunker env --persist' to set User environment variables permanently)")
         else:
             logger.info('  eval "$(wif-bunker env)"')
-            if bunker_path.parent == default_config_dir().resolve():
-                logger.info("  (Tip: add that line to ~/.bashrc or ~/.zshrc so new shells pick it up automatically)")
+            logger.info("  (Tip: run 'wif-bunker env --persist' to add this to ~/.zshrc or ~/.bashrc)")
         logger.info("")
         logger.info("Or set the environment variables manually:")
         logger.info("  %s", format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"))
@@ -797,6 +885,15 @@ def _write_executable_adc_file(
 def _cmd_env(args: argparse.Namespace) -> None:
     """Execute ``wif-bunker env`` (print copy-pasteable/eval-able shell env vars)."""
     if args.unset:
+        if args.persist:
+            loc = persist_env_vars(
+                {
+                    "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES": "",
+                    "GOOGLE_APPLICATION_CREDENTIALS": "",
+                },
+                unset=True,
+            )
+            logger.warning("Removed persisted environment variables from %s", loc)
         print(format_unset_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", shell=args.shell))
         print(format_unset_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", shell=args.shell))
         return
@@ -814,6 +911,9 @@ def _cmd_env(args: argparse.Namespace) -> None:
             token_url = str(adc_cfg.get("token_url", ""))
             if _probe_agent_endpoint(token_url) is None:
                 logger.warning("WIF Bunker agent does not appear to be running at %s", token_url)
+        if args.persist:
+            loc = persist_env_vars({"GOOGLE_APPLICATION_CREDENTIALS": str(adc_path)})
+            logger.warning("Persisted environment variables to %s", loc)
         print(format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path), shell=args.shell))
         return
 
@@ -830,8 +930,37 @@ def _cmd_env(args: argparse.Namespace) -> None:
         )
         logger.warning("Generated executable ADC config: %s", adc_path)
 
+    if args.persist:
+        loc = persist_env_vars(
+            {
+                "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES": "1",
+                "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path),
+            }
+        )
+        logger.warning("Persisted environment variables to %s", loc)
+
     print(format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1", shell=args.shell))
     print(format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path), shell=args.shell))
+
+
+def _cmd_jwk(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Execute ``wif-bunker jwk`` (export RFC 7517 public JWKS JSON)."""
+    if args.config and not (args.signer or _infer_signer_type(args)):
+        bunker_cfg = BunkerConfig.load(resolve_config_path(args.config, for_setup=False))
+        jwks: dict[str, Any] = {"keys": [bunker_cfg.public_jwk]}
+    else:
+        signer_cfg = _signer_config_from_args(args, parser)
+        signer = load_signer(signer_cfg)
+        jwks, _ = build_jwks_from_signer(signer)
+
+    rendered = json.dumps(jwks, indent=2)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+        logger.info("JWKS written to %s", out_path)
+    else:
+        print(rendered)
 
 
 def _cmd_agent(args: argparse.Namespace) -> None:
@@ -892,6 +1021,9 @@ def _main_impl() -> None:
     elif args.command == "env":
         log_stream = sys.stderr
         log_level = logging.DEBUG if args.debug else logging.WARNING
+    elif args.command == "jwk":
+        log_stream = sys.stderr
+        log_level = logging.DEBUG if args.debug else logging.INFO
     else:
         log_stream = None
         log_level = logging.DEBUG if args.debug else logging.INFO
@@ -917,6 +1049,8 @@ def _main_impl() -> None:
         _cmd_agent(args)
     elif args.command == "env":
         _cmd_env(args)
+    elif args.command == "jwk":
+        _cmd_jwk(args, parser)
     elif args.command == "sign-jwt":
         _cmd_sign_jwt(args)
     elif args.command == "status":

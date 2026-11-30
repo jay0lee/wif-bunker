@@ -57,6 +57,8 @@ pip install git+https://github.com/jay0lee/wif-bunker.git
 
 ### 2. Connect your hardware to Google Cloud
 
+Make sure you already have a Google Cloud project and service account (the same service account you would otherwise download a JSON key file for). WIF Bunker never creates projects or modifies project-wide IAM policies — it only configures Workload Identity Federation and grants your hardware key permission to impersonate that service account.
+
 Run `wif-bunker setup` with no arguments for guided setup:
 
 ```bash
@@ -66,49 +68,78 @@ wif-bunker setup
 WIF Bunker automatically detects hardware keys on your machine (Linux TPM, Mac Secure Enclave, Windows Certificate Store, or a plugged-in YubiKey). If you haven't created a hardware key yet, `wif-bunker setup` prints the exact one-time command for your OS right in the terminal.
 
 Then it signs you into Google Cloud once in your browser to configure everything:
-1. Prompts for your Google Cloud project and service account (such as an existing GAM or app service account, or creates a new one).
-2. Creates a Workload Identity Pool and uploads your hardware's **public** key to Google Cloud.
+1. Lists your accessible Google Cloud projects and existing service accounts so you can pick from a numbered menu.
+2. Creates (or reuses) a Workload Identity Pool, uploads your hardware's **public** key, and binds `roles/iam.workloadIdentityUser` on your service account.
 3. Saves `bunker.json` and `adc.json` in `~/.config/wif-bunker/` (`%APPDATA%\wif-bunker\` on Windows), then runs a live test to confirm everything works.
 
 <details>
 <summary>Non-interactive / scripted examples</summary>
 
+`--project` is inferred automatically from `--service-account` (pass `--project OTHER_PROJECT` only if your WIF pool lives in a different project than the service account, or when using `--no-service-account`).
+
 ```bash
 # Linux TPM (example handle 0x81000001)
 wif-bunker setup \
   --signer linux-tpm --tpm-handle 0x81000001 \
-  --use-project my-wif-project
+  --service-account my-sa@my-project.iam.gserviceaccount.com
 
 # YubiKey (example slot 9c)
 wif-bunker setup \
   --signer yubikey --yubikey-slot 9c \
-  --use-project my-wif-project
+  --service-account my-sa@my-project.iam.gserviceaccount.com
 
 # Windows TPM / Certificate Store
 wif-bunker setup \
   --signer windows-certstore --windows-subject "WIF Bunker" \
-  --use-project my-wif-project
+  --service-account my-sa@my-project.iam.gserviceaccount.com
 
 # macOS Secure Enclave
 wif-bunker setup \
   --signer macos-secureenclave --macos-label "wif-bunker" \
-  --use-project my-wif-project
+  --service-account my-sa@my-project.iam.gserviceaccount.com
 ```
+</details>
+
+<details>
+<summary>Locked-down GCP environments (minimum IAM roles &amp; admin/Terraform pre-provisioning)</summary>
+
+**If you run `wif-bunker setup` yourself**, you do **not** need Project Owner or Editor. The minimum IAM roles are:
+- `roles/iam.workloadIdentityPoolAdmin` on the project hosting the WIF pool (plus `resourcemanager.projects.get`, or pass `--project-number` to skip project lookup)
+- `roles/iam.serviceAccountAdmin` on the target service account (for `iam.serviceAccounts.setIamPolicy`)
+- Enabled APIs on the project: `iam.googleapis.com`, `sts.googleapis.com`, and `iamcredentials.googleapis.com`
+
+**If an administrator or Terraform provisions GCP resources for you:**
+1. Export your hardware key's public JWKS file and hand `jwks.json` to your admin:
+   ```bash
+   wif-bunker jwk -o jwks.json
+   ```
+2. Once your admin creates the WIF pool, OIDC provider (mapping `google.subject = assertion.sub`), and `roles/iam.workloadIdentityUser` binding, generate your local `bunker.json` and `adc.json` with **zero** GCP admin API calls or browser sign-in:
+   ```bash
+   wif-bunker setup --skip-gcp \
+     --project-number 123456789012 \
+     --service-account my-sa@my-project.iam.gserviceaccount.com \
+     --use-pool my-wif-pool \
+     --use-provider my-oidc-provider \
+     --subject my-workstation
+   ```
 </details>
 
 ### 3. Use your credentials
 
-Apply the environment variables into your current shell from any directory:
+Apply the environment variables in your current shell, or persist them permanently for future shells, scripts, and scheduled tasks:
 
 ```bash
-# Apply in bash / zsh (or add this line to ~/.bashrc or ~/.zshrc to persist across shells):
+# Current shell only (macOS / Linux):
 eval "$(wif-bunker env)"
 
-# On Windows PowerShell:
+# Current shell only (Windows PowerShell):
 wif-bunker env | Invoke-Expression
+
+# Persist permanently (Windows User env vars or ~/.zshrc / ~/.bashrc):
+wif-bunker env --persist
 ```
 
-*(Run `wif-bunker env` by itself if you just want to inspect the exact `export` lines, or `wif-bunker status` to verify which credentials your shell is using and test live Google Cloud authentication.)*
+*(Run `wif-bunker env --persist --unset` to remove persisted variables, or `wif-bunker status` anytime to inspect active credentials and test live Google Cloud authentication.)*
 
 Any tool or library that supports Google Cloud Application Default Credentials now authenticates using your hardware key automatically:
 
@@ -125,10 +156,9 @@ Need to replace a YubiKey or rotate a TPM key? Re-run `wif-bunker setup` pointin
 ```bash
 wif-bunker setup \
   --signer linux-tpm --tpm-handle 0x81000001 \
-  --use-project my-wif-project \
   --use-pool bunker-wif-pool \
   --use-provider my-oidc-provider \
-  --use-service-account bunker-wif-sa@my-wif-project.iam.gserviceaccount.com \
+  --service-account my-sa@my-project.iam.gserviceaccount.com \
   --subject my-host
 ```
 
@@ -183,7 +213,8 @@ Here are the moving parts and Google's documentation if you'd like to dig deeper
 | Command | What it does |
 |---|---|
 | `wif-bunker setup` | Link a hardware key to Google Cloud and save `bunker.json` and `adc.json` |
-| `wif-bunker env` | Print (or `eval`) the shell environment variables needed for your config |
+| `wif-bunker env` | Print, `eval`, or `--persist` the environment variables needed for your config |
+| `wif-bunker jwk` | Export your hardware key's public JWKS JSON (for admins or Terraform) |
 | `wif-bunker status` | Check active shell ADC, print missing env vars, and test live Google Cloud auth |
 | `wif-bunker agent` | Run the optional backup localhost token-caching agent (writes `adc-agent.json`) |
 | `wif-bunker version` | Show installed version, available hardware signers, and system diagnostics |
