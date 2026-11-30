@@ -30,6 +30,17 @@ from wif_bunker.config import (
     resolve_config_path,
 )
 from wif_bunker.gcp_client import GCPClient
+from wif_bunker.guided import (
+    DEFAULT_GUIDED_PROVIDER_ID,
+    DEFAULT_JWKS_FILENAME,
+    GCP_SETUP_MODES,
+    default_workload_subject,
+    format_console_guide,
+    format_gcloud_guide,
+    prompt_gcp_mode,
+    prompt_guided_verification,
+    resolve_manual_gcp_targets,
+)
 from wif_bunker.interactive import prompt_gcp_targets, prompt_hardware_key
 from wif_bunker.modes import (
     _classify_adc_file,
@@ -347,23 +358,40 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Create an OIDC provider with this custom ID.",
     )
 
-    gcp_group.add_argument("--subject", help="Custom OIDC 'sub' claim (default: bunker-workload-<timestamp>).")
+    gcp_group.add_argument("--subject", help="Custom OIDC 'sub' claim (default: hostname or bunker-workload-<ts>).")
     gcp_group.add_argument(
         "--issuer-uri",
         help="Custom OIDC 'iss' URI (must start with https://; never fetched by Google).",
     )
-    gcp_group.add_argument(
-        "--skip-gcp",
-        action="store_true",
+    mode_grp = gcp_group.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--gcp-mode",
+        dest="gcp_mode",
+        choices=list(GCP_SETUP_MODES),
+        default=None,
         help=(
-            "Do not make GCP admin API calls — write bunker.json and adc.json locally "
-            "for a WIF pool/provider already provisioned by an admin or Terraform."
+            "How to configure Google Cloud: 'auto' calls GCP APIs directly, "
+            "'gcloud' prints gcloud CLI commands, 'console' prints Cloud Console steps, "
+            "'skip' only writes local files."
         ),
+    )
+    mode_grp.add_argument(
+        "--guide",
+        dest="gcp_mode",
+        choices=("gcloud", "console"),
+        help=argparse.SUPPRESS,
+    )
+    mode_grp.add_argument(
+        "--skip-gcp",
+        dest="gcp_mode",
+        action="store_const",
+        const="skip",
+        help="Shorthand for '--gcp-mode skip' (write bunker.json and adc.json locally without GCP API calls).",
     )
     gcp_group.add_argument(
         "--use-adc",
         action="store_true",
-        help="Authenticate setup calls via existing ADC instead of browser OAuth.",
+        help="Authenticate automatic setup calls via existing ADC instead of browser OAuth.",
     )
     gcp_group.add_argument("--client-secrets-file", metavar="FILE", help="Custom Desktop OAuth client_secrets.json.")
 
@@ -380,6 +408,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--adc-file",
         default=None,
         help=f"Path to write executable ADC config (default: {DEFAULT_EXECUTABLE_ADC_FILE} alongside --config).",
+    )
+    out_grp.add_argument(
+        "--jwks-file",
+        default=None,
+        help=(
+            "Path to write public JWKS JSON in guided gcloud/console mode "
+            f"(default: {DEFAULT_JWKS_FILENAME} alongside --config)."
+        ),
     )
     out_grp.add_argument(
         "--no-adc",
@@ -600,12 +636,18 @@ def _resolve_self_command() -> str:
     return "wif-bunker"
 
 
-def _verify_setup_end_to_end(bunker_cfg: BunkerConfig, signer: Any, bunker_path: Path) -> None:
+def _verify_setup_end_to_end(
+    bunker_cfg: BunkerConfig,
+    signer: Any,
+    bunker_path: Path,
+    *,
+    max_attempts: int = 15,
+) -> None:
     """Run live OIDC STS exchange + localhost agent ADC verification after setup."""
-    logger.info("=== 5) Verifying End-to-End OIDC WIF Authentication ===")
+    logger.info("=== Verifying End-to-End OIDC WIF Authentication ===")
 
     @with_retries(
-        max_attempts=15,
+        max_attempts=max_attempts,
         expected_errors=(400, 403, 404),
         retryable_exceptions=(google.auth.exceptions.RefreshError, google.auth.exceptions.OAuthError),
         retry_msg="Waiting for WIF/IAM propagation",
@@ -668,10 +710,17 @@ def _validate_setup_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         parser.error("--use-adc and --client-secrets-file are mutually exclusive.")
     if args.issuer_uri and not args.issuer_uri.startswith("https://"):
         parser.error("--issuer-uri must start with 'https://'.")
+    if args.project_number and not str(args.project_number).strip().isdigit():
+        parser.error("--project-number must be numeric (e.g. 123456789012).")
+    if args.gcp_mode in ("gcloud", "console", "skip") and (args.use_adc or args.client_secrets_file):
+        parser.error(f"--use-adc and --client-secrets-file only apply to '--gcp-mode auto' (got '{args.gcp_mode}').")
     if not args.project and args.service_account:
         args.project = infer_project_from_sa_email(args.service_account)
 
-    if args.skip_gcp:
+    if args.gcp_mode is None and (args.use_adc or args.client_secrets_file or not _is_interactive()):
+        args.gcp_mode = "auto"
+
+    if args.gcp_mode == "skip":
         if not args.project_number:
             parser.error("--skip-gcp requires --project-number.")
         if not args.service_account and not args.no_service_account:
@@ -687,6 +736,8 @@ def _validate_setup_args(args: argparse.Namespace, parser: argparse.ArgumentPars
             parser.error("Please specify --service-account SA_EMAIL (or --no-service-account).")
         if not args.project:
             parser.error("Please specify --project PROJECT_ID (could not infer from --service-account).")
+        if args.gcp_mode in ("gcloud", "console") and not args.project_number:
+            parser.error(f"--gcp-mode {args.gcp_mode} requires --project-number when running non-interactively.")
 
 
 def _apply_workload_overrides(args: argparse.Namespace, config: WorkloadConfig) -> None:
@@ -713,10 +764,10 @@ def _provision_gcp_wif(
     config: WorkloadConfig,
     jwks: dict[str, Any],
 ) -> tuple[str, str | None, str]:
-    """Configure WIF Pool, OIDC Provider, and SA IAM binding (or skip when ``--skip-gcp`` is set)."""
-    if args.skip_gcp:
+    """Configure WIF Pool, OIDC Provider, and SA IAM binding (or skip when ``--gcp-mode skip``)."""
+    if args.gcp_mode == "skip":
         config.project_id = args.project
-        project_number = str(args.project_number)
+        project_number = str(args.project_number).strip()
         sa_email = None if args.no_service_account else args.service_account
         logger.info("=== 2) Skipping GCP Admin API Calls (--skip-gcp) ===")
         logger.info("    Project:        %s (%s)", config.project_id, project_number)
@@ -747,7 +798,7 @@ def _provision_gcp_wif(
         # Step 2: Verify existing GCP project & service account
         logger.info("=== 2) Using GCP Project: %s ===", config.project_id)
         project_number = (
-            str(args.project_number) if args.project_number else client.get_project_number(config.project_id)
+            str(args.project_number).strip() if args.project_number else client.get_project_number(config.project_id)
         )
         logger.info("    Project number: %s", project_number)
         if sa_email:
@@ -775,6 +826,73 @@ def _provision_gcp_wif(
     return project_number, sa_email, provider_id
 
 
+def _save_local_configs(
+    args: argparse.Namespace,
+    *,
+    config: WorkloadConfig,
+    project_number: str,
+    provider_id: str,
+    sa_email: str | None,
+    signer_cfg: dict[str, Any],
+    jwk_entry: dict[str, Any],
+    bunker_path: Path,
+) -> tuple[BunkerConfig, Path]:
+    """Write ``bunker.json`` and optional executable ``adc.json``."""
+    audience = (
+        f"//iam.googleapis.com/projects/{project_number}"
+        f"/locations/global/workloadIdentityPools/{config.pool_id}"
+        f"/providers/{provider_id}"
+    )
+    bunker_cfg = BunkerConfig(
+        project_id=config.project_id,
+        project_number=project_number,
+        pool_id=config.pool_id,
+        provider_id=provider_id,
+        audience=audience,
+        issuer_uri=config.issuer_uri,
+        subject=config.subject,
+        service_account_email=sa_email,
+        signer=signer_cfg,
+        public_jwk=jwk_entry,
+    )
+    bunker_cfg.save(bunker_path)
+    adc_path = Path(args.adc_file).resolve() if args.adc_file else bunker_path.parent / DEFAULT_EXECUTABLE_ADC_FILE
+    if args.write_executable_adc:
+        _write_executable_adc_file(
+            bunker_cfg,
+            bunker_path=bunker_path,
+            adc_path=adc_path,
+            executable_cache_file=args.executable_cache_file,
+            jwt_lifetime=args.jwt_lifetime,
+        )
+    return bunker_cfg, adc_path
+
+
+def _log_setup_complete_banner(*, write_executable_adc: bool, adc_path: Path) -> None:
+    """Print the post-setup shell activation banner."""
+    logger.info("")
+    logger.info("=" * 70)
+    logger.info("WIF Bunker OIDC Setup Complete!")
+    if write_executable_adc:
+        logger.info("")
+        logger.info("Ready to use immediately (1 HW sign/hour):")
+        if sys.platform == "win32":
+            logger.info("  wif-bunker env | Invoke-Expression")
+            logger.info("  (Tip: run 'wif-bunker env --persist' to set User environment variables permanently)")
+        else:
+            logger.info('  eval "$(wif-bunker env)"')
+            logger.info("  (Tip: run 'wif-bunker env --persist' to add this to ~/.zshrc or ~/.bashrc)")
+        logger.info("")
+        logger.info("Or set the environment variables manually:")
+        logger.info("  %s", format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"))
+        logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path)))
+    else:
+        logger.info("")
+        logger.info("Generate adc.json and print shell exports anytime with:")
+        logger.info("  wif-bunker env")
+    logger.info("=" * 70)
+
+
 def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Execute ``wif-bunker setup``."""
     _validate_setup_args(args, parser)
@@ -794,67 +912,78 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     logger.info("    Algorithm: %s", jwk_entry["alg"])
     logger.info("    Key ID:    %s", jwk_entry["kid"])
 
+    if args.gcp_mode is None:
+        args.gcp_mode = prompt_gcp_mode()
+
     config = WorkloadConfig()
+    if args.gcp_mode in ("gcloud", "console"):
+        config.provider_id = DEFAULT_GUIDED_PROVIDER_ID
+        config.issuer_uri = f"https://wif-bunker.internal/{config.provider_id}"
+        config.subject = default_workload_subject()
     _apply_workload_overrides(args, config)
-    project_number, sa_email, provider_id = _provision_gcp_wif(args, parser, config, jwks)
 
-    # Step 5: Write bunker.json (+ optional executable adc.json)
-    audience = (
-        f"//iam.googleapis.com/projects/{project_number}"
-        f"/locations/global/workloadIdentityPools/{config.pool_id}"
-        f"/providers/{provider_id}"
-    )
-    bunker_cfg = BunkerConfig(
-        project_id=config.project_id,
-        project_number=project_number,
-        pool_id=config.pool_id,
-        provider_id=provider_id,
-        audience=audience,
-        issuer_uri=config.issuer_uri,
-        subject=config.subject,
-        service_account_email=sa_email,
-        signer=signer_cfg,
-        public_jwk=jwk_entry,
-    )
-    bunker_cfg.save(bunker_path)
-    logger.info("=== 5) Configuration Saved: %s ===", bunker_path)
+    if args.gcp_mode in ("gcloud", "console"):
+        project_id, project_number, sa_email = resolve_manual_gcp_targets(args, parser, interactive=_is_interactive())
+        config.project_id = project_id
+        jwks_path = Path(args.jwks_file).resolve() if args.jwks_file else bunker_path.parent / DEFAULT_JWKS_FILENAME
+        jwks_path.parent.mkdir(parents=True, exist_ok=True)
+        jwks_path.write_text(json.dumps(jwks, indent=2) + "\n", encoding="utf-8")
 
-    adc_path = Path(args.adc_file).resolve() if args.adc_file else bunker_path.parent / DEFAULT_EXECUTABLE_ADC_FILE
-    if args.write_executable_adc:
-        _write_executable_adc_file(
-            bunker_cfg,
+        bunker_cfg, adc_path = _save_local_configs(
+            args,
+            config=config,
+            project_number=project_number,
+            provider_id=config.provider_id,
+            sa_email=sa_email,
+            signer_cfg=signer_cfg,
+            jwk_entry=jwk_entry,
             bunker_path=bunker_path,
-            adc_path=adc_path,
-            executable_cache_file=args.executable_cache_file,
-            jwt_lifetime=args.jwt_lifetime,
         )
+        logger.info("=== 2) Local Configuration & Public Key Saved ===")
+        logger.info("    Public JWKS:    %s", jwks_path)
+        logger.info("    Bunker config:  %s", bunker_path)
+        if args.write_executable_adc:
+            logger.info("    ADC config:     %s", adc_path)
+
+        guide_fn = format_gcloud_guide if args.gcp_mode == "gcloud" else format_console_guide
+        logger.info(
+            "%s",
+            guide_fn(
+                bunker_cfg,
+                jwks_path=jwks_path,
+                reuse_pool=bool(args.use_pool),
+                reuse_provider=bool(args.use_provider),
+            ),
+        )
+
+        if args.skip_verify or not _is_interactive():
+            logger.info("Once Google Cloud is configured, test live auth anytime with: wif-bunker status")
+        else:
+            prompt_guided_verification(
+                lambda: _verify_setup_end_to_end(bunker_cfg, signer, bunker_path, max_attempts=4)
+            )
+        _log_setup_complete_banner(write_executable_adc=args.write_executable_adc, adc_path=adc_path)
+        return
+
+    project_number, sa_email, provider_id = _provision_gcp_wif(args, parser, config, jwks)
+    bunker_cfg, adc_path = _save_local_configs(
+        args,
+        config=config,
+        project_number=project_number,
+        provider_id=provider_id,
+        sa_email=sa_email,
+        signer_cfg=signer_cfg,
+        jwk_entry=jwk_entry,
+        bunker_path=bunker_path,
+    )
+    logger.info("=== 5) Configuration Saved: %s ===", bunker_path)
+    if args.write_executable_adc:
         logger.info("    Executable ADC config written: %s", adc_path)
 
-    # Step 6: Live End-to-End Verification (OIDC JWT → STS → SA → Agent ADC)
     if not args.skip_verify:
         _verify_setup_end_to_end(bunker_cfg, signer, bunker_path)
 
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("WIF Bunker OIDC Setup Complete!")
-    if args.write_executable_adc:
-        logger.info("")
-        logger.info("Ready to use immediately (1 HW sign/hour):")
-        if sys.platform == "win32":
-            logger.info("  wif-bunker env | Invoke-Expression")
-            logger.info("  (Tip: run 'wif-bunker env --persist' to set User environment variables permanently)")
-        else:
-            logger.info('  eval "$(wif-bunker env)"')
-            logger.info("  (Tip: run 'wif-bunker env --persist' to add this to ~/.zshrc or ~/.bashrc)")
-        logger.info("")
-        logger.info("Or set the environment variables manually:")
-        logger.info("  %s", format_env_cmd("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"))
-        logger.info("  %s", format_env_cmd("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path)))
-    else:
-        logger.info("")
-        logger.info("Generate adc.json and print shell exports anytime with:")
-        logger.info("  wif-bunker env")
-    logger.info("=" * 70)
+    _log_setup_complete_banner(write_executable_adc=args.write_executable_adc, adc_path=adc_path)
 
 
 def _write_executable_adc_file(

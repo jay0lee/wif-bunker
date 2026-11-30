@@ -67,53 +67,58 @@ wif-bunker setup
 
 WIF Bunker automatically detects hardware keys on your machine (Linux TPM, Mac Secure Enclave, Windows Certificate Store, or a plugged-in YubiKey). If you haven't created a hardware key yet, `wif-bunker setup` prints the exact one-time command for your OS right in the terminal.
 
-Then it signs you into Google Cloud once in your browser to configure everything:
-1. Lists your accessible Google Cloud projects and existing service accounts so you can pick from a numbered menu.
-2. Creates (or reuses) a Workload Identity Pool, uploads your hardware's **public** key, and binds `roles/iam.workloadIdentityUser` on your service account.
-3. Saves `bunker.json` and `adc.json` in `~/.config/wif-bunker/` (`%APPDATA%\wif-bunker\` on Windows), then runs a live test to confirm everything works.
+Next, choose how you want to configure the Google Cloud side (interactively, or up front via `--gcp-mode`):
+- **Automatic (`--gcp-mode auto`, default):** Signs you in via browser (or `--use-adc`), lists your accessible projects and service accounts, creates/updates the WIF pool, OIDC provider, and `roles/iam.workloadIdentityUser` binding, writes `bunker.json` + `adc.json`, and verifies live authentication.
+- **Guided `gcloud` CLI (`--gcp-mode gcloud`):** Writes `jwks.json`, `bunker.json`, and `adc.json` locally (no third-party OAuth app needed), prints the exact copy-pasteable `gcloud` commands for your terminal or Cloud Shell, and verifies live authentication once you press Enter.
+- **Guided Cloud Console (`--gcp-mode console`):** Writes `jwks.json`, `bunker.json`, and `adc.json` locally, prints direct `console.cloud.google.com` links with the exact values to paste/upload, and verifies live authentication once you press Enter.
 
 <details>
 <summary>Non-interactive / scripted examples</summary>
 
-`--project` is inferred automatically from `--service-account` (pass `--project OTHER_PROJECT` only if your WIF pool lives in a different project than the service account, or when using `--no-service-account`).
+Every interactive prompt can be answered up front via CLI flags (`--signer`, `--gcp-mode`, `--service-account` / `--no-service-account`, `--project`, `--project-number`, `--skip-verify`). `--project` is inferred automatically from `--service-account`.
 
 ```bash
-# Linux TPM (example handle 0x81000001)
+# Automatic GCP setup — Linux TPM (example handle 0x81000001)
 wif-bunker setup \
+  --gcp-mode auto \
   --signer linux-tpm --tpm-handle 0x81000001 \
   --service-account my-sa@my-project.iam.gserviceaccount.com
 
-# YubiKey (example slot 9c)
-wif-bunker setup \
-  --signer yubikey --yubikey-slot 9c \
+# Automatic GCP setup — YubiKey (slot 9c), Windows Cert Store, or macOS Secure Enclave
+wif-bunker setup --signer yubikey --yubikey-slot 9c \
   --service-account my-sa@my-project.iam.gserviceaccount.com
 
-# Windows TPM / Certificate Store
+wif-bunker setup --signer windows-certstore --windows-subject "WIF Bunker" \
+  --service-account my-sa@my-project.iam.gserviceaccount.com
+
+wif-bunker setup --signer macos-secureenclave --macos-label "wif-bunker" \
+  --service-account my-sa@my-project.iam.gserviceaccount.com
+
+# Guided gcloud or Cloud Console setup (writes jwks.json + bunker.json + adc.json locally)
 wif-bunker setup \
+  --gcp-mode gcloud \
   --signer windows-certstore --windows-subject "WIF Bunker" \
-  --service-account my-sa@my-project.iam.gserviceaccount.com
-
-# macOS Secure Enclave
-wif-bunker setup \
-  --signer macos-secureenclave --macos-label "wif-bunker" \
-  --service-account my-sa@my-project.iam.gserviceaccount.com
+  --service-account my-sa@my-project.iam.gserviceaccount.com \
+  --project-number 123456789012
 ```
 </details>
 
 <details>
 <summary>Locked-down GCP environments (minimum IAM roles &amp; admin/Terraform pre-provisioning)</summary>
 
-**If you run `wif-bunker setup` yourself**, you do **not** need Project Owner or Editor. The minimum IAM roles are:
+**If you use `--gcp-mode gcloud` or `--gcp-mode console`**, WIF Bunker makes **zero** Google Cloud admin API calls and requires no third-party OAuth app approval — you perform the steps directly in Google's own Cloud Console or `gcloud` / Cloud Shell.
+
+**If you run automatic setup (`--gcp-mode auto`)**, you do **not** need Project Owner or Editor. The minimum IAM roles are:
 - `roles/iam.workloadIdentityPoolAdmin` on the project hosting the WIF pool (plus `resourcemanager.projects.get`, or pass `--project-number` to skip project lookup)
 - `roles/iam.serviceAccountAdmin` on the target service account (for `iam.serviceAccounts.setIamPolicy`)
 - Enabled APIs on the project: `iam.googleapis.com`, `sts.googleapis.com`, and `iamcredentials.googleapis.com`
 
-**If an administrator or Terraform provisions GCP resources for you:**
+**If an administrator or Terraform provisions GCP resources separately:**
 1. Export your hardware key's public JWKS file and hand `jwks.json` to your admin:
    ```bash
    wif-bunker jwk -o jwks.json
    ```
-2. Once your admin creates the WIF pool, OIDC provider (mapping `google.subject = assertion.sub`), and `roles/iam.workloadIdentityUser` binding, generate your local `bunker.json` and `adc.json` with **zero** GCP admin API calls or browser sign-in:
+2. Once your admin creates the WIF pool, OIDC provider (mapping `google.subject = assertion.sub`), and `roles/iam.workloadIdentityUser` binding, generate your local `bunker.json` and `adc.json` silently with `--skip-gcp` (`--gcp-mode skip`):
    ```bash
    wif-bunker setup --skip-gcp \
      --project-number 123456789012 \
