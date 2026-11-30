@@ -30,6 +30,7 @@ from wif_bunker.config import (
     resolve_config_path,
 )
 from wif_bunker.gcp_client import GCPClient
+from wif_bunker.interactive import prompt_gcp_targets, prompt_hardware_key
 from wif_bunker.modes import (
     _classify_adc_file,
     _probe_agent_endpoint,
@@ -225,10 +226,17 @@ _SIGNER_ARG_POPULATORS = {
 }
 
 
+def _is_interactive() -> bool:
+    """Return True when stdin is attached to an interactive terminal."""
+    return bool(sys.stdin and sys.stdin.isatty())
+
+
 def _signer_config_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str, Any]:
-    """Build a serializable ``signer`` config dictionary from CLI flags."""
+    """Build a serializable ``signer`` config dictionary from CLI flags (or interactive discovery)."""
     stype = args.signer or _infer_signer_type(args)
     if not stype:
+        if _is_interactive():
+            return prompt_hardware_key(key_id=args.key_id)
         parser.error(
             "Please specify --signer (e.g. linux-tpm, windows-certstore, "
             "macos-secureenclave, yubikey, pkcs11, fido2-previewsign, software)."
@@ -274,7 +282,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_setup = subparsers.add_parser(
         "setup",
         parents=[common],
-        help="Bind a pre-existing hardware key to a GCP Static-JWKS OIDC WIF Provider and write bunker.json.",
+        help="Connect a hardware key to Google Cloud (run with no flags for guided setup).",
+        description=(
+            "Connect a hardware key to Google Cloud Workload Identity Federation. "
+            "Run 'wif-bunker setup' with no arguments for guided interactive setup "
+            "(auto-detects your hardware key), or pass flags below for scripting."
+        ),
     )
     _add_signer_args(p_setup)
 
@@ -614,8 +627,11 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
     logger.info("    Algorithm: %s", jwk_entry["alg"])
     logger.info("    Key ID:    %s", jwk_entry["kid"])
 
-    # Configure GCP resource names
+    # Configure GCP resource names (prompting interactively when flags were omitted)
     config = WorkloadConfig()
+    prompted_existing_project = (
+        prompt_gcp_targets(args, default_generated_project_id=config.project_id) if _is_interactive() else False
+    )
     if args.use_project:
         config.project_id = args.use_project
     elif args.create_project:
@@ -647,23 +663,28 @@ def _cmd_setup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
         client_secrets_file=args.client_secrets_file,
     ) as client:
         # Step 2: Project & APIs
+        required_apis = [
+            "iam.googleapis.com",
+            "sts.googleapis.com",
+            "iamcredentials.googleapis.com",
+            "cloudresourcemanager.googleapis.com",
+        ]
         if args.use_project:
             logger.info("=== 2) Using Existing GCP Project: %s ===", config.project_id)
             project_number = client.ensure_project(config.project_id)
             logger.info("    Project number: %s", project_number)
+            if prompted_existing_project:
+                try:
+                    client.enable_apis(project_number, required_apis)
+                except requests.exceptions.HTTPError as exc:
+                    if exc.response is None or exc.response.status_code != 403:
+                        raise
+                    logger.debug("Skipping enable_apis (403); assuming APIs are already enabled.")
         else:
             logger.info("=== 2) Creating GCP Project (%s) ===", config.project_id)
             project_number = client.ensure_project(config.project_id, folder=args.folder)
             logger.info("=== 2b) Enabling Required APIs ===")
-            client.enable_apis(
-                project_number,
-                [
-                    "iam.googleapis.com",
-                    "sts.googleapis.com",
-                    "iamcredentials.googleapis.com",
-                    "cloudresourcemanager.googleapis.com",
-                ],
-            )
+            client.enable_apis(project_number, required_apis)
 
         # Step 3: SA + WIF Pool + Static-JWKS OIDC Provider
         logger.info("=== 3) Configuring Static-JWKS OIDC WIF Provider ===")

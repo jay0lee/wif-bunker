@@ -55,19 +55,29 @@ Download and run the installer for your architecture (`windows-x86_64-setup.exe`
 pip install git+https://github.com/jay0lee/wif-bunker.git
 ```
 
-### 2. Create a hardware key (once)
+### 2. Connect your hardware to Google Cloud
 
-Follow the short setup guide for your hardware in the table above to create a non-exportable P-256 (`ES256`, recommended) or RSA-2048+ (`RS256`) key.
+Run `wif-bunker setup` with no arguments for guided setup:
 
-### 3. Connect your hardware to Google Cloud
+```bash
+wif-bunker setup
+```
 
-Run `wif-bunker setup` to link your hardware key to a Google Cloud project and service account:
+WIF Bunker automatically detects hardware keys on your machine (Linux TPM, Mac Secure Enclave, Windows Certificate Store, or a plugged-in YubiKey). If you haven't created a hardware key yet, `wif-bunker setup` prints the exact one-time command for your OS right in the terminal.
+
+Then it signs you into Google Cloud once in your browser to configure everything:
+1. Prompts for your Google Cloud project and service account (such as an existing GAM or app service account, or creates a new one).
+2. Creates a Workload Identity Pool and uploads your hardware's **public** key to Google Cloud.
+3. Saves `bunker.json` and `adc.json` in `~/.config/wif-bunker/` (`%APPDATA%\wif-bunker\` on Windows), then runs a live test to confirm everything works.
+
+<details>
+<summary>Non-interactive / scripted examples</summary>
 
 ```bash
 # Linux TPM (example handle 0x81000001)
 wif-bunker setup \
   --signer linux-tpm --tpm-handle 0x81000001 \
-  --create-project my-wif-project --gcp-folder 123456789
+  --use-project my-wif-project
 
 # YubiKey (example slot 9c)
 wif-bunker setup \
@@ -81,16 +91,12 @@ wif-bunker setup \
 
 # macOS Secure Enclave
 wif-bunker setup \
-  --signer macos-secureenclave --macos-label "WIF Bunker" \
+  --signer macos-secureenclave --macos-label "wif-bunker" \
   --use-project my-wif-project
 ```
+</details>
 
-`wif-bunker setup` signs you into Google Cloud once in your browser to configure everything automatically:
-1. Creates a Workload Identity Pool and uploads your hardware's **public** key to Google Cloud.
-2. Connects it to a Google Cloud service account (or skips the service account if you pass `--no-service-account`).
-3. Saves `bunker.json` and `adc.json` in `~/.config/wif-bunker/` (`%APPDATA%\wif-bunker\` on Windows), then runs a live test to confirm everything works.
-
-### 4. Use your credentials
+### 3. Use your credentials
 
 Apply the environment variables into your current shell from any directory:
 
