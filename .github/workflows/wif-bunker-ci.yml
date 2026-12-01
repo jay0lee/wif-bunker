@@ -40,9 +40,19 @@ jobs:
 
       - name: Install system dependencies (Linux)
         run: |
-          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
-          sudo apt-get "${APT_OPTS[@]}" update
-          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10)
+          for attempt in 1 2 3; do
+            if sudo apt-get "${APT_OPTS[@]}" update && \
+               sudo apt-get "${APT_OPTS[@]}" install -y --fix-missing --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "apt-get failed after ${attempt} attempts" >&2
+              exit 1
+            fi
+            echo "Transient apt mirror error (attempt ${attempt}/3); retrying in 5s..."
+            sleep 5
+          done
 
       - name: Set up latest Python and OpenSSL
         id: setup-python-ssl
@@ -93,9 +103,19 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
-          sudo apt-get "${APT_OPTS[@]}" update
-          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10)
+          for attempt in 1 2 3; do
+            if sudo apt-get "${APT_OPTS[@]}" update && \
+               sudo apt-get "${APT_OPTS[@]}" install -y --fix-missing --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "apt-get failed after ${attempt} attempts" >&2
+              exit 1
+            fi
+            echo "Transient apt mirror error (attempt ${attempt}/3); retrying in 5s..."
+            sleep 5
+          done
 
       - name: Set up latest Python and OpenSSL
         id: setup-python-ssl
@@ -158,9 +178,19 @@ jobs:
 
       - name: Install system dependencies (Linux)
         run: |
-          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
-          sudo apt-get "${APT_OPTS[@]}" update
-          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10)
+          for attempt in 1 2 3; do
+            if sudo apt-get "${APT_OPTS[@]}" update && \
+               sudo apt-get "${APT_OPTS[@]}" install -y --fix-missing --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "apt-get failed after ${attempt} attempts" >&2
+              exit 1
+            fi
+            echo "Transient apt mirror error (attempt ${attempt}/3); retrying in 5s..."
+            sleep 5
+          done
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
