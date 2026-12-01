@@ -186,21 +186,74 @@ jobs:
           cert_sha1: ${{ env.WINDOWS_CODESIGN_CERT_HASH }}
           debug: 'true'
 
-      - name: "Windows: Sign wif-bunker.exe"
+      - name: "Windows: Sign wif-bunker.exe, .dll, and .pyd files"
         if: runner.os == 'Windows' && env.TOTP_SECRET != ''
         shell: pwsh
         env:
           TOTP_SECRET: ${{ secrets.TOTP_SECRET }}
         run: |
-          $exe = "dist\wif-bunker\wif-bunker.exe"
-          $thumbprint = if ($env:CERTUM_CERT_THUMBPRINT) { $env:CERTUM_CERT_THUMBPRINT } else { $env:WINDOWS_CODESIGN_CERT_HASH }
-          $signtool = if ($env:CERTUM_SIGNTOOL_PATH) { $env:CERTUM_SIGNTOOL_PATH } else { "signtool" }
-          Write-Host "Signing $exe with thumbprint $thumbprint using $signtool..."
-          & $signtool sign /sha1 "$thumbprint" /tr http://time.certum.pl /td SHA256 /fd SHA256 /v "$exe"
-          if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
-          Write-Host "Verifying signature..."
-          & $signtool verify /pa /v "$exe"
-          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+          $distDir = (Resolve-Path "dist\wif-bunker").Path
+          $thumbprint = if ("${{ steps.certum.outputs.cert-thumbprint }}") {
+            "${{ steps.certum.outputs.cert-thumbprint }}"
+          } elseif ($env:CERTUM_CERT_THUMBPRINT) {
+            $env:CERTUM_CERT_THUMBPRINT
+          } else {
+            $env:WINDOWS_CODESIGN_CERT_HASH
+          }
+          $signtool = if ("${{ steps.certum.outputs.signtool-path }}") {
+            "${{ steps.certum.outputs.signtool-path }}"
+          } elseif ($env:CERTUM_SIGNTOOL_PATH) {
+            $env:CERTUM_SIGNTOOL_PATH
+          } else {
+            "signtool"
+          }
+
+          Write-Host "Scanning for .exe, .dll, and .pyd files in $distDir..."
+          $files = @(Get-ChildItem -Path $distDir -Recurse -File -Include *.exe, *.dll, *.pyd)
+          $filesToSign = @()
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature $file.FullName
+            if ($sig.Status -ne 'Valid') {
+              $filesToSign += $file.FullName
+            } else {
+              Write-Host "Skipping $($file.Name) - Already validly signed by $($sig.SignerCertificate.Subject)"
+            }
+          }
+
+          if ($filesToSign.Count -gt 0) {
+            Write-Host "Batch signing $($filesToSign.Count) files with thumbprint $thumbprint using $signtool..."
+            # Chunk into batches of 50 to stay well under Windows's 32,767-char command-line limit
+            $chunkSize = 50
+            for ($i = 0; $i -lt $filesToSign.Count; $i += $chunkSize) {
+              $upperBound = [Math]::Min($i + $chunkSize - 1, $filesToSign.Count - 1)
+              $chunk = @($filesToSign[$i..$upperBound])
+              Write-Host "Signing chunk ($([int]($i / $chunkSize) + 1): $($chunk.Count) files)..."
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                & $signtool sign /sha1 "$thumbprint" /tr http://time.certum.pl /td SHA256 /fd SHA256 /v @chunk
+                if ($LASTEXITCODE -eq 0) { break }
+                if ($attempt -eq 3) { throw "signtool sign failed after 3 attempts (exit code $LASTEXITCODE)" }
+                Write-Warning "signtool sign attempt $attempt failed (exit code $LASTEXITCODE); retrying in 5s..."
+                Start-Sleep -Seconds 5
+              }
+            }
+          } else {
+            Write-Host "No files require signing."
+          }
+
+          Write-Host "Verifying signatures across all $($files.Count) binaries..."
+          & $signtool verify /pa /v "dist\wif-bunker\wif-bunker.exe"
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed on wif-bunker.exe with exit code $LASTEXITCODE" }
+          $invalid = @()
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature $file.FullName
+            if ($sig.Status -ne 'Valid') {
+              $invalid += "$($file.FullName) ($($sig.Status))"
+            }
+          }
+          if ($invalid.Count -gt 0) {
+            throw "Found unsigned or invalidly signed binaries:`n$($invalid -join "`n")"
+          }
+          Write-Host "Verified all $($files.Count) .exe, .dll, and .pyd files have valid Authenticode signatures."
 
       # ══════════════════════════════════════════════════════════════════════
       # Package

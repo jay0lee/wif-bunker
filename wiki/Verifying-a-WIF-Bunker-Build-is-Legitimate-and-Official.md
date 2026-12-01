@@ -127,7 +127,7 @@ source=Notarized Developer ID
 
 ## 4. Windows Code Signing
 
-All Windows binaries (`wif-bunker.exe` and the InnoSetup installer) are code-signed with an EV (Extended Validation) code signing certificate issued by **Certum**.
+All Windows binaries (`wif-bunker.exe`, bundled `.dll` and `.pyd` libraries, and the InnoSetup installer) are code-signed with an EV (Extended Validation) code signing certificate issued by **Certum**.
 
 ### Verify via GUI
 
