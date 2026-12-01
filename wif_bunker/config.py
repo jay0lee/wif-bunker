@@ -53,6 +53,17 @@ def resolve_config_path(config_arg: str | Path | None = None, *, for_setup: bool
     return default_config_dir() / DEFAULT_CONFIG_FILENAME
 
 
+def gcloud_config_dir() -> Path:
+    """Return the active Google Cloud SDK configuration directory."""
+    cloudsdk_cfg = os.environ.get("CLOUDSDK_CONFIG")
+    if cloudsdk_cfg:
+        return Path(cloudsdk_cfg)
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
+        return Path(appdata) / "gcloud"
+    return Path.home() / ".config" / "gcloud"
+
+
 _SA_EMAIL_PROJECT_RE = re.compile(r"^[^@\s]+@([a-z][a-z0-9-]{4,28}[a-z0-9])\.iam\.gserviceaccount\.com$")
 
 
@@ -93,6 +104,7 @@ __all__ = [
     "BunkerConfig",
     "WorkloadConfig",
     "default_config_dir",
+    "gcloud_config_dir",
     "infer_project_from_sa_email",
     "resolve_config_path",
 ]
@@ -198,10 +210,6 @@ class WorkloadConfig:
     project_id: str = ""
     workload_cn: str = field(init=False)  # OIDC JWT `sub` claim
     issuer_uri: str = field(init=False)
-
-    # Signer selection & locator parameters
-    signer_type: str | None = None
-    signer_params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.provider_id = f"bunker-oidc-prov-{self.suffix}"

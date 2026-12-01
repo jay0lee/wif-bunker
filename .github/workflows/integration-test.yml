@@ -316,7 +316,7 @@ jobs:
           echo "Selected YubiKey serial=$SERIAL"
           echo "serial=$SERIAL" >> "$GITHUB_OUTPUT"
 
-          # Reset PIV and generate a fresh ES256 key in slot 9c (on-device so attestation passes!)
+          # Reset PIV and generate a fresh ES256 key in slot 9c
           "${PYTHON}" - "$SERIAL" <<'PYEOF'
           import sys
           from ykman.device import list_all_devices

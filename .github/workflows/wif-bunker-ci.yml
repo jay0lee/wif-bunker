@@ -8,6 +8,7 @@ on:
       - 'wif_bunker/**'
       - 'tests/**'
       - 'pyproject.toml'
+      - '.pylintrc'
       - 'packaging/wif-bunker.spec'
       - '.github/workflows/wif-bunker-ci.yml'
   pull_request:
@@ -16,6 +17,7 @@ on:
       - 'wif_bunker/**'
       - 'tests/**'
       - 'pyproject.toml'
+      - '.pylintrc'
       - 'packaging/wif-bunker.spec'
       - '.github/workflows/wif-bunker-ci.yml'
 
@@ -62,8 +64,7 @@ jobs:
           # fallback keeps pycparser's CFFI build working regardless.
           export CFLAGS="-std=c11 ${CFLAGS:-}"
 
-          pip install ruff pylint
-          pip install .
+          pip install ".[dev]"
 
       - name: Ruff lint
         run: ruff check .
@@ -133,8 +134,7 @@ jobs:
             fi
           fi
 
-          pip install pytest pytest-cov
-          pip install .
+          pip install ".[dev]"
 
       - name: Run tests
         run: pytest --cov --cov-report=term-missing

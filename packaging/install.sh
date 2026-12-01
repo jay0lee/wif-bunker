@@ -142,15 +142,15 @@ if [ -z "$DOWNLOAD_URL" ]; then
 fi
 
 TARBALL=$(basename "$DOWNLOAD_URL")
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading $TARBALL..."
-curl -L -f -o "$TARBALL" "$DOWNLOAD_URL" || { echo "Download failed"; exit 1; }
+curl -L -f -o "$TMP_DIR/$TARBALL" "$DOWNLOAD_URL" || { echo "Download failed"; exit 1; }
 
 echo "Extracting to $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
-tar -xzf "$TARBALL" -C "$INSTALL_DIR" --strip-components=1
-
-rm "$TARBALL"
+tar -xzf "$TMP_DIR/$TARBALL" -C "$INSTALL_DIR" --strip-components=1
 
 if [ $UPGRADE_ONLY -eq 0 ]; then
     # Setup PATH

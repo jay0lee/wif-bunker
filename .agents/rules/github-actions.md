@@ -16,8 +16,7 @@ In workflow `run:` blocks:
 ## TPM (Hardware TPM NUC8)
 
 - **NEVER** clear or undefine NV indices — EK certificates and firmware-provisioned data live there and require platform auth (locked after boot) to restore.
-- Intel PTT does not store EK certs in NV RAM; they are fetched at runtime via `tpm2_getekcertificate` from Intel's Endorsement Provisioning Service.
-- The CI TPM reset should only flush transient/session contexts and evict persistent handles (`tpm2_evictcontrol`), then provision a fresh test key at `0x81000001`.
+- The CI TPM reset should only flush transient/session contexts and evict persistent handles (`tpm2_evictcontrol -C o -c "$h"`), then provision a fresh test key at `0x81000001`.
 - Do not suppress stderr from TPM commands (`2>/dev/null`) — surface errors so they can be diagnosed.
 
 ## Error Handling

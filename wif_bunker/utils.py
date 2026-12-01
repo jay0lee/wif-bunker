@@ -234,14 +234,10 @@ class _CleanFormatter(logging.Formatter):
 def with_retries(
     max_attempts: int = 25,
     expected_errors: tuple[int, ...] = (403, 404),
-    custom_error_text: str | None = None,
     retryable_exceptions: tuple[type[Exception], ...] = (),
     retry_msg: str = "Waiting for propagation",
 ) -> Callable:
-    """Decorator that retries on expected HTTP errors with capped exponential backoff.
-
-    Also retries on any exception type listed in *retryable_exceptions*.
-    """
+    """Decorator that retries on expected HTTP errors with capped exponential backoff."""
 
     def decorator(func: Callable) -> Callable:
         @wraps(func)
@@ -265,9 +261,7 @@ def with_retries(
                 except requests.exceptions.HTTPError as exc:
                     status = exc.response.status_code
                     body = exc.response.text
-                    is_expected_status = status in expected_errors
-                    is_custom_error = custom_error_text and custom_error_text in body
-                    if (is_expected_status or is_custom_error) and attempt < max_attempts - 1:
+                    if status in expected_errors and attempt < max_attempts - 1:
                         sleep_time = min(2**attempt, MAX_BACKOFF_SECONDS)
                         logger.info(
                             "    %s (%d/%d), %ds...",
@@ -278,7 +272,6 @@ def with_retries(
                         )
                         time.sleep(sleep_time)
                         continue
-                    # Final attempt or unexpected error — log full detail.
                     logger.error(
                         "HTTP %d from %s FAILED after %d attempts — %s",
                         status,

@@ -23,6 +23,7 @@ from wif_bunker.config import (
     DEFAULT_EXECUTABLE_ADC_FILE,
     BunkerConfig,
     default_config_dir,
+    gcloud_config_dir,
     resolve_config_path,
 )
 from wif_bunker.oidc import mint_google_access_token, verify_project_access
@@ -69,13 +70,7 @@ def _classify_adc_file(adc_path: Path) -> tuple[str, dict[str, Any] | None]:
 
 def _gcloud_adc_path() -> Path:
     """Return the well-known gcloud Application Default Credentials path."""
-    cloudsdk_cfg = os.environ.get("CLOUDSDK_CONFIG")
-    if cloudsdk_cfg:
-        return Path(cloudsdk_cfg) / "application_default_credentials.json"
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-        return Path(appdata) / "gcloud" / "application_default_credentials.json"
-    return Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+    return gcloud_config_dir() / "application_default_credentials.json"
 
 
 def _describe_jwt_cache(cache_path: Path) -> str:

@@ -68,7 +68,7 @@ A successful verification looks like:
 ```
 ✓ Verification succeeded!
 
-sha256:abc123... was attested by a]
+sha256:abc123... was attested by:
 Repo:       jay0lee/wif-bunker
 Workflow:   .github/workflows/release.yml
 ```

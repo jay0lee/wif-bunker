@@ -12,10 +12,9 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from wif_bunker.config import infer_project_from_sa_email
+from wif_bunker.config import gcloud_config_dir, infer_project_from_sa_email
 
 logger = logging.getLogger(__name__)
 
@@ -214,9 +213,9 @@ def format_key_setup_instructions() -> str:
             "  sc_auth create-ctk-identity -l wif-bunker -k p-256-ne\n"
             "  # Optional: add '-t bio' to require Touch ID once per hour\n\n"
             "Or create a key on a YubiKey 5 (PIV slot 9c):\n"
-            "  ykman piv keys generate -a ECCP256 9c /tmp/yk-pub.pem && \\\n"
-            '  ykman piv certificates generate -s "CN=WIF Bunker" -d 10950 9c /tmp/yk-pub.pem && \\\n'
-            "  rm -f /tmp/yk-pub.pem\n\n"
+            '  TMP_YK=$(mktemp -d) && ykman piv keys generate -a ECCP256 9c "$TMP_YK/pub.pem" && \\\n'
+            '  ykman piv certificates generate -s "CN=WIF Bunker" -d 10950 9c "$TMP_YK/pub.pem" && \\\n'
+            '  rm -rf "$TMP_YK"\n\n'
             "Then run 'wif-bunker setup' again."
         )
     if sys.platform == "win32":
@@ -235,15 +234,16 @@ def format_key_setup_instructions() -> str:
     return (
         "No hardware keys were detected on this Linux machine.\n\n"
         "Create a non-exportable TPM 2.0 key at handle 0x81000001:\n"
-        "  tpm2_createprimary -C o -g sha256 -G ecc256 -c /tmp/primary.ctx && \\\n"
-        "  tpm2_create -C /tmp/primary.ctx -g sha256 -G ecc:ecdsa-sha256 -u /tmp/key.pub -r /tmp/key.priv && \\\n"
-        "  tpm2_load -C /tmp/primary.ctx -u /tmp/key.pub -r /tmp/key.priv -c /tmp/key.ctx && \\\n"
-        "  tpm2_evictcontrol -C o -c /tmp/key.ctx 0x81000001 && \\\n"
-        "  rm -f /tmp/primary.ctx /tmp/key.pub /tmp/key.priv /tmp/key.ctx\n\n"
+        '  TMP_TPM=$(mktemp -d) && tpm2_createprimary -C o -g sha256 -G ecc256 -c "$TMP_TPM/primary.ctx" && \\\n'
+        '  tpm2_create -C "$TMP_TPM/primary.ctx" -g sha256 -G ecc:ecdsa-sha256 \\\n'
+        '    -u "$TMP_TPM/key.pub" -r "$TMP_TPM/key.priv" && \\\n'
+        '  tpm2_load -C "$TMP_TPM/primary.ctx" -u "$TMP_TPM/key.pub" \\\n'
+        '    -r "$TMP_TPM/key.priv" -c "$TMP_TPM/key.ctx" && \\\n'
+        '  tpm2_evictcontrol -C o -c "$TMP_TPM/key.ctx" 0x81000001 && rm -rf "$TMP_TPM"\n\n'
         "Or create a key on a YubiKey 5 (PIV slot 9c):\n"
-        "  ykman piv keys generate -a ECCP256 9c /tmp/yk-pub.pem && \\\n"
-        '  ykman piv certificates generate -s "CN=WIF Bunker" -d 10950 9c /tmp/yk-pub.pem && \\\n'
-        "  rm -f /tmp/yk-pub.pem\n\n"
+        '  TMP_YK=$(mktemp -d) && ykman piv keys generate -a ECCP256 9c "$TMP_YK/pub.pem" && \\\n'
+        '  ykman piv certificates generate -s "CN=WIF Bunker" -d 10950 9c "$TMP_YK/pub.pem" && \\\n'
+        '  rm -rf "$TMP_YK"\n\n'
         "Then run 'wif-bunker setup' again."
     )
 
@@ -255,14 +255,7 @@ def detect_default_gcp_project() -> str | None:
         if val:
             return val
 
-    cloudsdk_cfg = os.environ.get("CLOUDSDK_CONFIG")
-    if cloudsdk_cfg:
-        gcloud_dir = Path(cloudsdk_cfg)
-    elif sys.platform == "win32":
-        appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-        gcloud_dir = Path(appdata) / "gcloud"
-    else:
-        gcloud_dir = Path.home() / ".config" / "gcloud"
+    gcloud_dir = gcloud_config_dir()
 
     active_name = "default"
     active_file = gcloud_dir / "active_config"

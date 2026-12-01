@@ -54,7 +54,6 @@ class GCPClient:
     ) -> None:
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json"})
-        self._token_lock = threading.Lock()
 
         if use_adc:
             try:
@@ -133,6 +132,7 @@ class GCPClient:
         code_verifier = secrets.token_urlsafe(64)  # 43-128 chars
         code_challenge = base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest()).rstrip(b"=").decode()
         auth_code = None
+        code_event = threading.Event()
 
         # Start a local redirect server on a random port.
         class _RedirectHandler(http.server.BaseHTTPRequestHandler):
@@ -150,6 +150,8 @@ class GCPClient:
                 self_handler.wfile.write(
                     b"<h2>Authorization complete.</h2><p>You may close this window and return to the terminal.</p>"
                 )
+                if auth_code:
+                    code_event.set()
 
             def log_message(self_handler, *args):  # pylint: disable=no-self-argument,arguments-differ
                 pass  # Suppress request logging.
@@ -210,10 +212,7 @@ class GCPClient:
         #   1. Local server catches the redirect automatically
         #   2. User pastes the redirect URL into stdin
         # Two daemon threads race; whichever gets the code first wins.
-        code_event = threading.Event()
-
         def _serve_until_code():
-            nonlocal auth_code
             server.timeout = 1
             while not code_event.is_set():
                 server.handle_request()
@@ -241,16 +240,6 @@ class GCPClient:
                         auth_code = pasted
                         code_event.set()
                         return
-
-        # Patch the handler to signal the event when code is captured.
-        orig_do_get = _RedirectHandler.do_GET
-
-        def _signaling_do_get(self_handler):  # pylint: disable=invalid-name
-            orig_do_get(self_handler)
-            if auth_code:
-                code_event.set()
-
-        _RedirectHandler.do_GET = _signaling_do_get  # pylint: disable=invalid-name
 
         server_thread = threading.Thread(target=_serve_until_code, daemon=True)
         stdin_thread = threading.Thread(target=_read_stdin_for_code, daemon=True)
@@ -676,9 +665,12 @@ class GCPClient:
             sa_policy = {}
 
         sa_pruned = False
+        pool_marker = f"/workloadIdentityPools/{pool_id}/"
         for binding in sa_policy.get("bindings", []):
             old_members = binding.get("members", [])
-            new_members = [m for m in old_members if not (m.startswith("deleted:") and sa_email in m)]
+            new_members = [
+                m for m in old_members if not (m.startswith("deleted:") and (sa_email in m or pool_marker in m))
+            ]
             if len(new_members) != len(old_members):
                 sa_pruned = True
                 binding["members"] = new_members
