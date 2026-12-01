@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import importlib
 import stat
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+import wif_bunker
 from wif_bunker.config import (
     SIGNER_TYPES,
     SUPPORTED_OIDC_ALGORITHMS,
@@ -126,3 +129,20 @@ def test_bunker_config_load_errors(tmp_path):
     missing_fields.write_text('{"project_id": "p"}', encoding="utf-8")
     with pytest.raises(ValueError, match="missing required field"):
         BunkerConfig.load(missing_fields)
+
+
+def test_python_311_minimum_enforced(monkeypatch):
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    assert pyproject["project"]["requires-python"] == ">=3.11"
+    assert pyproject["tool"]["ruff"]["target-version"] == "py311"
+    classifiers = pyproject["project"]["classifiers"]
+    assert "Programming Language :: Python :: 3.10" not in classifiers
+    for minor in ("3.11", "3.12", "3.13", "3.14", "3.15"):
+        assert f"Programming Language :: Python :: {minor}" in classifiers
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "version_info", (3, 10, 19, "final", 0))
+        with pytest.raises(RuntimeError, match=r"Python 3\.11 or newer"):
+            importlib.reload(wif_bunker)
+    importlib.reload(wif_bunker)

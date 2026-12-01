@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import os
+import sys
+
+if sys.version_info < (3, 11):  # noqa: UP036
+    raise RuntimeError("WIF Bunker requires Python 3.11 or newer.")
 
 __version__ = "dev"  # Replaced by build process with datetime version
 

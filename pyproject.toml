@@ -6,7 +6,16 @@ build-backend = "setuptools.build_meta"
 name = "wif-bunker"
 version = "0.2.0"
 description = "Hardware-backed OIDC Workload Identity Federation for Google Cloud"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
 dependencies = [
     "requests>=2.31",
     "cryptography>=44.0",
@@ -40,7 +49,7 @@ wif-bunker = "wif_bunker.cli:main"
 
 # ── Ruff ──
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 exclude = [
     ".venv",

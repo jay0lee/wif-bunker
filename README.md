@@ -46,7 +46,7 @@ bash <(curl -s -S -L https://raw.githubusercontent.com/jay0lee/wif-bunker/main/p
 
 Download and run the installer for your architecture (`windows-x86_64-setup.exe` or `windows-arm64-setup.exe`) from [Releases](https://github.com/jay0lee/wif-bunker/releases).
 
-**From source (Python 3.10+):**
+**From source (Python 3.11+):**
 
 ```bash
 # On Linux, install system libraries for TPM and smart card support first:
