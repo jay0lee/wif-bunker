@@ -40,8 +40,9 @@ jobs:
 
       - name: Install system dependencies (Linux)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${APT_OPTS[@]}" update
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
 
       - name: Set up latest Python and OpenSSL
         id: setup-python-ssl
@@ -92,8 +93,9 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${APT_OPTS[@]}" update
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
 
       - name: Set up latest Python and OpenSSL
         id: setup-python-ssl
@@ -156,8 +158,9 @@ jobs:
 
       - name: Install system dependencies (Linux)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${APT_OPTS[@]}" update
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libpcsclite-dev libtss2-dev swig pkg-config
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
